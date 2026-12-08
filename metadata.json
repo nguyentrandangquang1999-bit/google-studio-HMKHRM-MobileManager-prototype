@@ -1,0 +1,11 @@
+{
+  "name": "HMK HRM — Manager Ticket Approval R1.0",
+  "description": "App NV + App Manager\n",
+  "requestFramePermissions": [
+    "geolocation",
+    "camera"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
