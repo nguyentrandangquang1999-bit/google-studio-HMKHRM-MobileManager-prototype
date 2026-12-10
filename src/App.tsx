@@ -22,6 +22,17 @@ import Timesheet from './screens/Timesheet';
 import ManagerWorkspaceHub from './screens/manager/ManagerWorkspaceHub';
 import ManagerTicketList from './screens/manager/ManagerTicketList';
 import ManagerTicketDetail from './screens/manager/ManagerTicketDetail';
+import { MultiDomainApprovalProvider } from './context/MultiDomainApprovalContext';
+import { ShiftSwapListScreen } from './screens/manager/ShiftSwapListScreen';
+import { ShiftSwapDetailScreen } from './screens/manager/ShiftSwapDetailScreen';
+import { ShiftCancellationListScreen } from './screens/manager/ShiftCancellationListScreen';
+import { ShiftCancellationDetailScreen } from './screens/manager/ShiftCancellationDetailScreen';
+import { ScheduleApprovalWorkspaceScreen } from './screens/manager/ScheduleApprovalWorkspaceScreen';
+import { LeaveApprovalListScreen } from './screens/manager/LeaveApprovalListScreen';
+import { LeaveRequestDetailScreen } from './screens/manager/LeaveRequestDetailScreen';
+import { LeaveCancelDetailScreen } from './screens/manager/LeaveCancelDetailScreen';
+import { ManagerQcControllerScreen } from './screens/manager/ManagerQcControllerScreen';
+import { ManagerPersonalWorkspaceScreen } from './screens/manager/ManagerPersonalWorkspaceScreen';
 import { APP_BUILD_ID } from './buildInfo';
 
 function StaticBuildMarker() {
@@ -37,34 +48,47 @@ export default function App() {
     <div className="bg-slate-200 h-screen max-h-screen w-screen overflow-hidden flex items-center justify-center">
       <AppProvider>
         <ManagerApprovalProvider>
-          <BrowserRouter>
-            <Routes>
-              <Route path="/login" element={<Login />} />
-              <Route path="/forgot-password" element={<ForgotPassword />} />
-              <Route path="/setup-biometric" element={<BiometricSetup />} />
-              <Route path="/notifications" element={<Notifications />} />
+          <MultiDomainApprovalProvider>
+            <BrowserRouter>
+              <Routes>
+                <Route path="/login" element={<Login />} />
+                <Route path="/forgot-password" element={<ForgotPassword />} />
+                <Route path="/setup-biometric" element={<BiometricSetup />} />
+                <Route path="/notifications" element={<Notifications />} />
 
-              {/* Existing Employee Workspace — 100% preserved */}
-              <Route path="/" element={<AppLayout />}>
-                <Route index element={<Dashboard />} />
-                <Route path="schedule" element={<Schedule />} />
-                <Route path="attendance" element={<Attendance />} />
-                <Route path="timesheet" element={<Timesheet />} />
-                <Route path="requests" element={<Requests />} />
-                <Route path="payslip" element={<Payslip />} />
-                <Route path="profile" element={<Profile />} />
-              </Route>
+                {/* Existing Employee Workspace — 100% preserved */}
+                <Route path="/" element={<AppLayout />}>
+                  <Route index element={<Dashboard />} />
+                  <Route path="schedule" element={<Schedule />} />
+                  <Route path="attendance" element={<Attendance />} />
+                  <Route path="timesheet" element={<Timesheet />} />
+                  <Route path="requests" element={<Requests />} />
+                  <Route path="payslip" element={<Payslip />} />
+                  <Route path="profile" element={<Profile />} />
+                </Route>
 
-              {/* Isolated Manager Workspace — RBAC guarded inside ManagerLayout */}
-              <Route path="/manager" element={<ManagerLayout />}>
-                <Route index element={<ManagerWorkspaceHub />} />
-                <Route path="approvals/tickets" element={<ManagerTicketList />} />
-                <Route path="approvals/tickets/:ticketId" element={<ManagerTicketDetail />} />
-              </Route>
+                {/* Isolated Manager Workspace — RBAC guarded inside ManagerLayout */}
+                <Route path="/manager" element={<ManagerLayout />}>
+                  <Route index element={<ManagerWorkspaceHub />} />
+                  <Route path="approvals/tickets" element={<ManagerTicketList />} />
+                  <Route path="approvals/tickets/:ticketId" element={<ManagerTicketDetail />} />
+                  <Route path="approvals/schedule" element={<ScheduleApprovalWorkspaceScreen />} />
+                  <Route path="approvals/shift-swaps" element={<ShiftSwapListScreen />} />
+                  <Route path="approvals/shift-swaps/:requestId" element={<ShiftSwapDetailScreen />} />
+                  <Route path="approvals/shift-cancellations" element={<ShiftCancellationListScreen />} />
+                  <Route path="approvals/shift-cancellations/:requestId" element={<ShiftCancellationDetailScreen />} />
+                  <Route path="approvals/leaves" element={<LeaveApprovalListScreen />} />
+                  <Route path="approvals/leaves/:requestId" element={<LeaveRequestDetailScreen />} />
+                  <Route path="approvals/leave-cancellations" element={<LeaveApprovalListScreen />} />
+                  <Route path="approvals/leave-cancellations/:cancelRequestId" element={<LeaveCancelDetailScreen />} />
+                  <Route path="profile" element={<ManagerPersonalWorkspaceScreen />} />
+                  <Route path="qc" element={<ManagerQcControllerScreen />} />
+                </Route>
 
-              <Route path="*" element={<Navigate to="/" replace />} />
-            </Routes>
-          </BrowserRouter>
+                <Route path="*" element={<Navigate to="/" replace />} />
+              </Routes>
+            </BrowserRouter>
+          </MultiDomainApprovalProvider>
         </ManagerApprovalProvider>
       </AppProvider>
 

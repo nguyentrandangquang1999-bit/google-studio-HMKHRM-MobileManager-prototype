@@ -1,22 +1,68 @@
 import React from "react";
-import { Outlet, NavLink, Navigate, useLocation, useNavigate } from "react-router-dom";
-import { LayoutGrid, ClipboardCheck, ArrowLeftRight, ShieldAlert, ArrowLeft } from "lucide-react";
+import { Outlet, Navigate, useLocation, useNavigate } from "react-router-dom";
+import {
+  ArrowLeft,
+  CalendarClock,
+  CalendarOff,
+  ClipboardCheck,
+  LayoutGrid,
+  ShieldAlert,
+  User,
+} from "lucide-react";
 import { useApp } from "@/context/AppContext";
 import { useManagerApproval } from "@/context/ManagerApprovalContext";
+import { useMultiDomainApprovalOptional } from "@/context/MultiDomainApprovalContext";
+import {
+  getManagerBottomNavDestinations,
+  type ManagerBottomNavKey,
+} from "@/config/managerModules";
+import { shiftSwapApprovalAdapter } from "@/services/shiftSwapApprovalAdapter";
+import { shiftRegistrationCancellationAdapter } from "@/services/shiftRegistrationCancellationAdapter";
+import { leaveApprovalAdapter } from "@/services/leaveApprovalAdapter";
 import { cn } from "@/lib/utils";
 import { motion, AnimatePresence } from "motion/react";
 
+const NAV_ICON_MAP: Record<
+  ManagerBottomNavKey,
+  React.ComponentType<{ className?: string; strokeWidth?: number }>
+> = {
+  MANAGER_HOME: LayoutGrid,
+  ATTENDANCE: ClipboardCheck,
+  SCHEDULE: CalendarClock,
+  LEAVE: CalendarOff,
+  PERSONAL: User,
+};
+
 /**
- * Isolated Manager Workspace Shell & RBAC Route Guard (CRITICAL ADDENDUM).
+ * Isolated Manager Workspace Shell & RBAC Route Guard (R1.2.2 NAV-02).
  * - Blocks Employee-only accounts from all /manager/* routes.
- * - Completely separated from Employee BottomNav and Employee Requests/Attendance.
- * - Renders ONLY R1.0 active navigation items (App Quản lý, Duyệt Ticket, Về App NV).
+ * - Renders permission-filtered up-to-5-destination bottom navigation:
+ *   [Quản lý] [Chấm công] [Lịch làm việc] [Nghỉ phép] [Cá nhân]
+ * - Adapts grid column count cleanly to authorized destinations with zero empty slots.
+ * - Hides bottom nav on approval detail screens so sticky decision CTAs have clean thumb space.
  */
 export default function ManagerLayout() {
   const { user } = useApp();
-  const { hasManagerAccess, activePersona, pendingCountInScope } = useManagerApproval();
+  const { hasManagerAccess, activePersona, pendingCountInScope } =
+    useManagerApproval();
+  const multiDomainCtx = useMultiDomainApprovalOptional();
   const location = useLocation();
   const navigate = useNavigate();
+
+  const multiCounters = React.useMemo(() => {
+    if (multiDomainCtx) return multiDomainCtx.scopedCounters;
+    const swRes = shiftSwapApprovalAdapter.listShiftSwaps(activePersona);
+    const srcRes =
+      shiftRegistrationCancellationAdapter.listSrcRequests(activePersona);
+    const lvRes = leaveApprovalAdapter.listLeaveRequests(activePersona);
+    const lvcRes = leaveApprovalAdapter.listLeaveCancelRequests(activePersona);
+    return {
+      shiftSwapWaitingManager: swRes.ok ? swRes.data.counts.waitingManager : 0,
+      srcPending: srcRes.ok ? srcRes.data.counts.pending : 0,
+      leavePending: lvRes.ok ? lvRes.data.counts.pending : 0,
+      leaveCancelPending: lvcRes.ok ? lvcRes.data.counts.pending : 0,
+    };
+  }, [activePersona, multiDomainCtx]);
 
   if (!user) {
     return <Navigate to="/login" replace />;
@@ -47,16 +93,19 @@ export default function ManagerLayout() {
             </h1>
             <p className="text-xs text-slate-600 leading-relaxed">
               Tài khoản hiện tại (<strong>{activePersona.displayName}</strong> ·{" "}
-              {activePersona.permission.roleLabel}) không có quyền quản lý hoặc phạm vi duyệt
-              Ticket.
+              {activePersona.permission.roleLabel}) không có quyền quản lý hoặc
+              phạm vi xét duyệt.
             </p>
           </div>
 
           <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 text-left text-[11px] text-slate-600 space-y-1">
-            <p className="font-semibold text-slate-800">Kiểm tra phân quyền RBAC (403)</p>
+            <p className="font-semibold text-slate-800">
+              Kiểm tra phân quyền RBAC (403)
+            </p>
             <p>
-              Menu App Quản lý và toàn bộ đường dẫn <span className="font-mono">/manager/*</span>{" "}
-              bị chặn đối với tài khoản chỉ có quyền Nhân viên.
+              Menu App Quản lý và toàn bộ đường dẫn{" "}
+              <span className="font-mono">/manager/*</span> bị chặn đối với tài
+              khoản chỉ có quyền Nhân viên.
             </p>
           </div>
 
@@ -85,15 +134,42 @@ export default function ManagerLayout() {
     );
   }
 
-  // Hide Manager bottom nav on Ticket Detail so sticky approval CTA bar has clean thumb space
-  const isTicketDetailRoute = /^\/manager\/approvals\/tickets\/[^/]+$/.test(location.pathname);
+  // Hide Manager bottom nav on Approval Detail screens so sticky approval CTA bar has clean thumb space
+  const isApprovalDetailRoute =
+    /^\/manager\/approvals\/(tickets|shift-swaps|shift-cancellations|leaves|leave-cancellations)\/[^/]+$/.test(
+      location.pathname
+    );
+
+  const navDestinations = getManagerBottomNavDestinations(
+    activePersona.permission,
+    {
+      attendancePending: pendingCountInScope,
+      shiftSwapWaitingManager: multiCounters.shiftSwapWaitingManager,
+      srcPending: multiCounters.srcPending,
+      leavePending: multiCounters.leavePending,
+      leaveCancelPending: multiCounters.leaveCancelPending,
+    },
+    {
+      lastScheduleSubModule: multiDomainCtx?.lastScheduleSubModule,
+      lastLeaveSubModule: multiDomainCtx?.lastLeaveSubModule,
+    }
+  );
+
+  const gridColsClass =
+    navDestinations.length <= 2
+      ? "grid-cols-2"
+      : navDestinations.length === 3
+      ? "grid-cols-3"
+      : navDestinations.length === 4
+      ? "grid-cols-4"
+      : "grid-cols-5";
 
   return (
     <div className="mobile-container bg-slate-50">
       <div
         className={cn(
           "flex-1 overflow-y-auto overflow-x-hidden overscroll-contain",
-          isTicketDetailRoute ? "pb-36" : "pb-20"
+          isApprovalDetailRoute ? "pb-36" : "pb-20"
         )}
       >
         <AnimatePresence mode="wait">
@@ -110,58 +186,48 @@ export default function ManagerLayout() {
         </AnimatePresence>
       </div>
 
-      {/* Isolated Manager Bottom Navigation (Strictly R1.0 Active Items Only) */}
-      {!isTicketDetailRoute && (
+      {!isApprovalDetailRoute && navDestinations.length > 0 && (
         <nav
           aria-label="Điều hướng App Quản lý"
-          className="bg-white border-t border-slate-200 px-3 py-1.5 pb-safe absolute bottom-0 w-full grid grid-cols-3 items-center z-50 shadow-[0_-4px_12px_rgba(0,0,0,0.04)]"
+          className={cn(
+            "bg-white border-t border-slate-200 px-1.5 py-1 pb-safe absolute bottom-0 w-full grid items-center z-40 shadow-[0_-4px_12px_rgba(0,0,0,0.04)]",
+            gridColsClass
+          )}
         >
-          <NavLink
-            to="/manager"
-            end
-            className={({ isActive }) =>
-              cn(
-                "flex flex-col items-center justify-center min-h-[48px] rounded-xl transition-colors",
-                isActive
-                  ? "text-[#558BAD] bg-[#F0F6FA] font-bold"
-                  : "text-slate-500 hover:text-slate-800 font-medium"
-              )
-            }
-          >
-            <LayoutGrid className="w-5 h-5 mb-0.5" strokeWidth={2} />
-            <span className="text-[11px] whitespace-nowrap">App Quản lý</span>
-          </NavLink>
+          {navDestinations.map((dest) => {
+            const IconComp = NAV_ICON_MAP[dest.key];
+            const isActive = dest.isActiveForPathname(location.pathname);
 
-          <NavLink
-            to="/manager/approvals/tickets"
-            className={({ isActive }) =>
-              cn(
-                "flex flex-col items-center justify-center min-h-[48px] rounded-xl transition-colors relative",
-                isActive
-                  ? "text-[#558BAD] bg-[#F0F6FA] font-bold"
-                  : "text-slate-500 hover:text-slate-800 font-medium"
-              )
-            }
-          >
-            <div className="relative">
-              <ClipboardCheck className="w-5 h-5 mb-0.5" strokeWidth={2} />
-              {pendingCountInScope > 0 && (
-                <span className="absolute -top-1.5 -right-3 min-w-[18px] h-[16px] px-1 rounded-md bg-amber-500 text-white text-[10px] font-mono font-bold tabular-nums flex items-center justify-center">
-                  {pendingCountInScope}
+            return (
+              <button
+                key={dest.key}
+                type="button"
+                aria-current={isActive ? "page" : undefined}
+                onClick={() => navigate(dest.targetRoute)}
+                className={cn(
+                  "flex flex-col items-center justify-center min-h-[50px] px-1 rounded-xl transition-colors relative min-w-0",
+                  isActive
+                    ? "text-[#558BAD] bg-[#F0F6FA] font-bold"
+                    : "text-slate-500 hover:text-slate-800 hover:bg-slate-50 font-medium"
+                )}
+              >
+                <div className="relative flex items-center justify-center">
+                  <IconComp
+                    className="w-[19px] h-[19px] mb-0.5 shrink-0"
+                    strokeWidth={isActive ? 2.2 : 1.9}
+                  />
+                  {dest.pendingBadgeCount > 0 && (
+                    <span className="absolute -top-1.5 -right-3 min-w-[17px] h-[15px] px-1 rounded-md bg-amber-500 text-white text-[9.5px] font-mono font-bold tabular-nums flex items-center justify-center leading-none">
+                      {dest.pendingBadgeCount}
+                    </span>
+                  )}
+                </div>
+                <span className="text-[10px] leading-tight tracking-tight whitespace-nowrap truncate max-w-full">
+                  {dest.labelVi}
                 </span>
-              )}
-            </div>
-            <span className="text-[11px] whitespace-nowrap">Duyệt Ticket</span>
-          </NavLink>
-
-          <button
-            type="button"
-            onClick={() => navigate("/")}
-            className="flex flex-col items-center justify-center min-h-[48px] rounded-xl text-slate-500 hover:text-slate-800 hover:bg-slate-50 font-medium transition-colors"
-          >
-            <ArrowLeftRight className="w-5 h-5 mb-0.5" strokeWidth={1.9} />
-            <span className="text-[11px] whitespace-nowrap">App Nhân viên</span>
-          </button>
+              </button>
+            );
+          })}
         </nav>
       )}
     </div>

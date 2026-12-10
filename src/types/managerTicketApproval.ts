@@ -72,6 +72,7 @@ export type ManagerRoleCode =
   | "CHT"
   | "SUPERVISOR"
   | "OM"
+  | "HR_ADMIN"
   | "READ_ONLY_MANAGER";
 
 export type DataScopeLevel = "NONE" | "BRANCH" | "CLUSTER" | "REGION";
@@ -86,6 +87,24 @@ export interface PermissionContext {
   canRejectFullTicket: boolean;
   canSetupPostAuditAdhoc: boolean;
   canControlledCorrection: boolean;
+  /** R1.2 Module A — Shift Swap domain permissions (never inferred from canApproveTickets) */
+  canViewShiftSwaps?: boolean;
+  canApproveShiftSwaps?: boolean;
+  /** R1.2 Module B — Shift Registration Cancellation domain permissions */
+  canViewShiftRegistrationCancellations?: boolean;
+  canApproveShiftRegistrationCancellations?: boolean;
+  /** R1.2 Module C1 & C2 — Leave & Leave Cancellation domain permissions (HH-783 R2.0) */
+  canViewLeaveRequests?: boolean;
+  /** R1.2.1 independent Leave Cancellation view permission (defaults to canViewLeaveRequests when undefined) */
+  canViewLeaveCancelRequests?: boolean;
+  /** LEAVE_REQUEST_APPROVE */
+  canApproveLeaveRequests?: boolean;
+  /** LEAVE_CANCEL_REQUEST_APPROVE */
+  canApproveLeaveCancelRequests?: boolean;
+  /** MISSING_BOTH_ANNUAL_LEAVE_APPROVE */
+  canApproveMissingBothAnnualLeave?: boolean;
+  /** HR / Admin authorization for past-date Leave Cancellation (FR-LV-11 / LVC-09..10) */
+  canProcessPastLeaveCancellationAsHr?: boolean;
 }
 
 export interface DataScopeContext {

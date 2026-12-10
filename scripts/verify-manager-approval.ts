@@ -235,19 +235,28 @@ function confirmTravelApproveBinding(
   };
 }
 
-// 1. Strict Menu Isolation — Only Duyệt Ticket enabled in R1.0
-test("QA-MGR-01", "Strict Menu Isolation: only Duyệt Ticket active in R1.0 (future 3 disabled)", () => {
+// 1. Multi-Domain Menu Availability & Permission Isolation (R1.2 expansion of R1.0)
+test("QA-MGR-01", "R1.2 Multi-Domain Menu Availability & Permission Isolation: 4 approval modules enabled for multi-domain CHT, domain-isolated for single-domain, 0 for Employee-only", () => {
   const activeForCht = getActiveManagerModules(cht.permission);
-  assert(activeForCht.length === 1, `Expected 1 active module for CHT, got ${activeForCht.length}`);
+  assert(activeForCht.length === 4, `Expected 4 active R1.2 modules for multi-domain CHT, got ${activeForCht.length}`);
   assert(activeForCht[0].id === "attendance_ticket_approval", `Unexpected id: ${activeForCht[0].id}`);
   assert(activeForCht[0].title === "Duyệt Ticket", `Unexpected title: ${activeForCht[0].title}`);
   assert(activeForCht[0].route === "/manager/approvals/tickets", `Unexpected route: ${activeForCht[0].route}`);
+
+  // Attendance-only permission context sees strictly 1 module (Duyệt Ticket)
+  const attendanceOnlyModules = getActiveManagerModules({
+    ...cht.permission,
+    canViewShiftSwaps: false,
+    canViewShiftRegistrationCancellations: false,
+    canViewLeaveRequests: false,
+  });
+  assert(attendanceOnlyModules.length === 1 && attendanceOnlyModules[0].id === "attendance_ticket_approval", "Attendance-only permission must isolate strictly to Duyệt Ticket");
 
   const activeForEmp = getActiveManagerModules(empOnly.permission);
   assert(activeForEmp.length === 0, `Employee-only must see 0 manager modules, got ${activeForEmp.length}`);
 
   const futureDisabled = MANAGER_WORKSPACE_MODULES.filter((m) => !m.enabledInRelease);
-  assert(futureDisabled.length === 3, `Expected 3 disabled future modules, got ${futureDisabled.length}`);
+  assert(futureDisabled.length === 0, `Expected 0 disabled modules in R1.2 suite, got ${futureDisabled.length}`);
 });
 
 // 2. Demo Scenario Dataset Completeness (SC-01 .. SC-30)
@@ -15768,8 +15777,8 @@ test("QA-R1141-29", "SC-15 QA Workspace & Fixture Integrity (§14): SC15-VAR-C 1
   assert(JSON.stringify((adapter.getManagerTicketDetail("SC15-VAR-C", cht) as any).data.ticket) === varCSnap, "QA-R1141-29 SC15-VAR-I must not contaminate SC15-VAR-C");
 });
 
-test("QA-R1141-30", "Honest Boundary & Build Metadata: R1.1.1.11.4.1+ build marker set, TK-MGR-015 base stays NO_SUBMISSION (Employee->Manager runtime bridge remains CONTRACT_PENDING)", () => {
-  assert(/R1\.1\.1\.(11\.(4\.1|5|6|7|10)|12)/.test(APP_BUILD_NOTE), `QA-R1141-30 expected R1.1.1.11.4.1..12 in APP_BUILD_NOTE, got ${APP_BUILD_NOTE}`);
+test("QA-R1141-30", "Honest Boundary & Build Metadata: R1.1.1.11.4.1+ / R1.2 build marker set, TK-MGR-015 base stays NO_SUBMISSION (Employee->Manager runtime bridge remains CONTRACT_PENDING)", () => {
+  assert(/(R1\.1\.1\.(11\.(4\.1|5|6|7|10)|12)|R1\.2)/.test(APP_BUILD_NOTE), `QA-R1141-30 expected R1.1.1.11.4.1..12 or R1.2 in APP_BUILD_NOTE, got ${APP_BUILD_NOTE}`);
   const adapter = new LocalDemoManagerTicketApprovalAdapter();
   const baseDet = adapter.getManagerTicketDetail("TK-MGR-015", cht);
   assert(baseDet.ok, "QA-R1141-30 load TK-MGR-015 failed");
@@ -16892,8 +16901,8 @@ test("SC16-QA-19", "SC-15 R1.1.1.11.4.1 Option C non-regression: SC15-VAR-I 14:0
   assert(evalC.reconciliationRequired === false, "SC16-QA-19 SC15-VAR-C 13:00 must not trigger reconciliation");
 });
 
-test("SC16-QA-20", "Non-Travel REASON_ONLY (SC-01) & REJECT_FULL_TICKET unchanged; 30 core QA scenarios preserved; R1.1.1.11.5+ build metadata active", () => {
-  assert(/R1\.1\.1\.(11\.(5|6|7|10)|12)/.test(APP_BUILD_NOTE), `SC16-QA-20 expected R1.1.1.11.5..12 in APP_BUILD_NOTE, got ${APP_BUILD_NOTE}`);
+test("SC16-QA-20", "Non-Travel REASON_ONLY (SC-01) & REJECT_FULL_TICKET unchanged; 30 core QA scenarios preserved; R1.1.1.11.5+ / R1.2 build metadata active", () => {
+  assert(/(R1\.1\.1\.(11\.(5|6|7|10)|12)|R1\.2)/.test(APP_BUILD_NOTE), `SC16-QA-20 expected R1.1.1.11.5..12 or R1.2 in APP_BUILD_NOTE, got ${APP_BUILD_NOTE}`);
   const adapter = new LocalDemoManagerTicketApprovalAdapter();
 
   // Core 30 scenarios preserved
@@ -17391,10 +17400,10 @@ test("SC21-QA-17", "Preservation Regression Guard: SC-15 (Option C) & SC-16 (Tra
   );
 });
 
-test("SC21-QA-18", "Scope & Build Integrity: Exactly 30 Core Scenarios preserved, R1.1.1.11.6+ build metadata active, supplementary SC-21 fixtures isolated", () => {
+test("SC21-QA-18", "Scope & Build Integrity: Exactly 30 Core Scenarios preserved, R1.1.1.11.6+ / R1.2 build metadata active, supplementary SC-21 fixtures isolated", () => {
   assert(
-    /R1\.1\.1\.(11\.(6|7|10)|12)/.test(APP_BUILD_NOTE),
-    `SC21-QA-18 expected R1.1.1.11.6..12 in APP_BUILD_NOTE, got ${APP_BUILD_NOTE}`
+    /(R1\.1\.1\.(11\.(6|7|10)|12)|R1\.2)/.test(APP_BUILD_NOTE),
+    `SC21-QA-18 expected R1.1.1.11.6..12 or R1.2 in APP_BUILD_NOTE, got ${APP_BUILD_NOTE}`
   );
   const adapter = new LocalDemoManagerTicketApprovalAdapter();
   const core30 = createInitialManagerDemoTickets();
@@ -18444,10 +18453,10 @@ test("SC22-QA-23", "Single Attendance Record Scope Guard: Missing or multi-recor
   }
 });
 
-test("SC22-QA-24", "Non-Regression & Build Integrity: R1.1.1.11.7 build marker active, 30 Core Scenarios intact, supplementary SC-22 fixtures isolated, SC-15/16/21 preserved", () => {
+test("SC22-QA-24", "Non-Regression & Build Integrity: R1.1.1.11.7+ / R1.2 build marker active, 30 Core Scenarios intact, supplementary SC-22 fixtures isolated, SC-15/16/21 preserved", () => {
   assert(
-    /R1\.1\.1\.(11\.(7|10)|12)/.test(APP_BUILD_NOTE),
-    `SC22-QA-24 expected R1.1.1.11.7/10 or R1.1.1.12 in APP_BUILD_NOTE, got ${APP_BUILD_NOTE}`
+    /(R1\.1\.1\.(11\.(7|10)|12)|R1\.2)/.test(APP_BUILD_NOTE),
+    `SC22-QA-24 expected R1.1.1.11.7/10/12 or R1.2 in APP_BUILD_NOTE, got ${APP_BUILD_NOTE}`
   );
   const adapter = new LocalDemoManagerTicketApprovalAdapter();
   const core30 = createInitialManagerDemoTickets();
@@ -19342,10 +19351,10 @@ test("SC30-QA-29..36", "SC-30 Commit-Time Evidence Revalidation, Payroll Lock, R
   );
 });
 
-test("SC28_30-REG-01", "Consolidated Non-Regression & Build Integrity: R1.1.1.11.10 / R1.1.1.12 active, zero scenario-ID business bypasses, 30 canonical scenarios preserved", () => {
+test("SC28_30-REG-01", "Consolidated Non-Regression & Build Integrity: R1.1.1.11.10 / R1.1.1.12 / R1.2 active, zero scenario-ID business bypasses, 30 canonical scenarios preserved", () => {
   assert(
-    /R1\.1\.1\.(11\.10|12)/.test(APP_BUILD_NOTE),
-    `SC28_30-REG-01 expected R1.1.1.11.10 or R1.1.1.12 in APP_BUILD_NOTE, got ${APP_BUILD_NOTE}`
+    /(R1\.1\.1\.(11\.10|12)|R1\.2)/.test(APP_BUILD_NOTE),
+    `SC28_30-REG-01 expected R1.1.1.11.10/12 or R1.2 in APP_BUILD_NOTE, got ${APP_BUILD_NOTE}`
   );
   const adapter = new LocalDemoManagerTicketApprovalAdapter();
   const core30 = adapter.getAllRawTicketsForDemoLauncher();
@@ -20874,10 +20883,10 @@ test("QA-INT-10", "FINAL-F06/F06B QA-INT-10: Static QA script hygiene confirms z
   );
 });
 
-test("QA-INT-11", "R1.1.1.12 Build Identity & Core 30 Integrity: APP_BUILD_NOTE identifies R1.1.1.12, strictly 30 canonical scenarios SC-01..SC-30 with zero SC-31", () => {
+test("QA-INT-11", "R1.2.2 Build Identity & Core 30 Attendance Integrity: APP_BUILD_NOTE identifies R1.2.2 Suite while Attendance strictly preserves 30 canonical scenarios SC-01..SC-30 with zero SC-31", () => {
   assert(
-    APP_BUILD_NOTE === "HMK Mobile — Manager Ticket Approval R1.1.1.12",
-    `QA-INT-11 expected APP_BUILD_NOTE='HMK Mobile — Manager Ticket Approval R1.1.1.12', got '${APP_BUILD_NOTE}'`
+    APP_BUILD_NOTE === "HMK Mobile — Manager Approval Suite R1.2.2",
+    `QA-INT-11 expected APP_BUILD_NOTE='HMK Mobile — Manager Approval Suite R1.2.2', got '${APP_BUILD_NOTE}'`
   );
   const adapter = new LocalDemoManagerTicketApprovalAdapter();
   const core30 = adapter.getAllRawTicketsForDemoLauncher();

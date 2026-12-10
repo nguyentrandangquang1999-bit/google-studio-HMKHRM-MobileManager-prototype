@@ -1,6 +1,6 @@
 /**
- * Static Build Marker (Asia/Ho_Chi_Minh UTC+7)
- * Format: dd/mm/yyyy hh:mm
+ * Build identification stamp (Vietnam timezone UTC+7: dd/MM/yyyy HH:mm).
+ * Displayed in Manager Workspace & QC Controller to confirm active code version during UAT/BA review.
  */
-export const APP_BUILD_ID = "08/12/2026 23:45";
-export const APP_BUILD_NOTE = "HMK Mobile — Manager Ticket Approval R1.1.1.12";
+export const APP_BUILD_ID = "10/12/2026 16:45";
+export const APP_BUILD_NOTE = "HMK Mobile — Manager Approval Suite R1.2.2";

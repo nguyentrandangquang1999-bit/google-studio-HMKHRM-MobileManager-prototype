@@ -14,6 +14,10 @@ import {
   ArrowLeft,
   SlidersHorizontal,
   Layers,
+  ArrowLeftRight,
+  CalendarX2,
+  CalendarOff,
+  Gauge,
 } from "lucide-react";
 import { APP_BUILD_ID, APP_BUILD_NOTE } from "@/buildInfo";
 import {
@@ -24,8 +28,19 @@ import {
   type QaLauncherRouteOriginState,
   type QaLauncherViewMode,
 } from "@/config/managerQaLauncherMeta";
-import { getActiveManagerModules } from "@/config/managerModules";
+import {
+  MANAGER_APPROVAL_DOMAIN_GROUPS,
+  getActiveManagerModules,
+} from "@/config/managerModules";
+import {
+  canViewLeaveCancelSubModule,
+  canViewLeaveSubModule,
+} from "@/lib/managerFilterUtils";
 import { useManagerApproval } from "@/context/ManagerApprovalContext";
+import { useMultiDomainApprovalOptional } from "@/context/MultiDomainApprovalContext";
+import { shiftSwapApprovalAdapter } from "@/services/shiftSwapApprovalAdapter";
+import { shiftRegistrationCancellationAdapter } from "@/services/shiftRegistrationCancellationAdapter";
+import { leaveApprovalAdapter } from "@/services/leaveApprovalAdapter";
 import {
   ADHOC_DEMO_POLICY_PRESETS,
   MANAGER_NOTIFICATION_DEEP_LINKS,
@@ -49,9 +64,7 @@ import {
 export default function ManagerWorkspaceHub() {
   const navigate = useNavigate();
   const {
-    personas,
     activePersona,
-    setActivePersonaById,
     listResult,
     pendingCountInScope,
     qaLauncherState,
@@ -65,7 +78,6 @@ export default function ManagerWorkspaceHub() {
     sc15DemoVariants,
   } = useManagerApproval();
 
-  const [showPersonaSwitcher, setShowPersonaSwitcher] = useState(false);
   const [showQaTools, setShowQaTools] = useState(false);
   const [confirmResetOpen, setConfirmResetOpen] = useState(false);
   const [resetFeedback, setResetFeedback] = useState<string | null>(null);
@@ -75,11 +87,27 @@ export default function ManagerWorkspaceHub() {
   const activeModules = getActiveManagerModules(activePersona.permission);
   const summary = listResult.ok ? listResult.data.summary : null;
   const allDemoTickets = getAllDemoTicketsForScenarioLauncher();
+  const multiDomainCtx = useMultiDomainApprovalOptional();
 
-  const handleSelectPersona = (personaId: string) => {
-    setActivePersonaById(personaId);
-    setShowPersonaSwitcher(false);
-  };
+  const multiCounters = React.useMemo(() => {
+    if (multiDomainCtx) return multiDomainCtx.scopedCounters;
+    const swRes = shiftSwapApprovalAdapter.listShiftSwaps(activePersona);
+    const srcRes =
+      shiftRegistrationCancellationAdapter.listSrcRequests(activePersona);
+    const lvRes = leaveApprovalAdapter.listLeaveRequests(activePersona);
+    const lvcRes = leaveApprovalAdapter.listLeaveCancelRequests(activePersona);
+    return {
+      shiftSwapWaitingManager: swRes.ok ? swRes.data.counts.waitingManager : 0,
+      shiftSwapWaitingPeer: swRes.ok ? swRes.data.counts.waitingPeer : 0,
+      shiftSwapTotal: swRes.ok ? swRes.data.counts.totalScoped : 0,
+      srcPending: srcRes.ok ? srcRes.data.counts.pending : 0,
+      srcTotal: srcRes.ok ? srcRes.data.counts.totalScoped : 0,
+      leavePending: lvRes.ok ? lvRes.data.counts.pending : 0,
+      leaveTotal: lvRes.ok ? lvRes.data.counts.totalScoped : 0,
+      leaveCancelPending: lvcRes.ok ? lvcRes.data.counts.pending : 0,
+      leaveCancelTotal: lvcRes.ok ? lvcRes.data.counts.totalScoped : 0,
+    };
+  }, [activePersona, multiDomainCtx]);
 
   const handleToggleQaTools = () => {
     const next = !isQaToolsExpanded;
@@ -143,193 +171,192 @@ export default function ManagerWorkspaceHub() {
 
   return (
     <div className="flex flex-col min-h-full bg-slate-50">
-      {/* Clean Top App Bar */}
-      <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-slate-200 px-4 py-2.5 flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <button
-            type="button"
-            onClick={() => navigate("/")}
-            aria-label="Về App Nhân viên"
-            className="min-w-[44px] min-h-[44px] rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 flex items-center justify-center shrink-0"
-          >
-            <ArrowLeft className="w-4 h-4" />
-          </button>
-          <div className="min-w-0">
-            <h1 className="text-base font-bold text-slate-900 font-display truncate">
-              App Quản lý
-            </h1>
-            <p className="text-[11px] text-slate-500 truncate">
-              {activePersona.displayName} · {activePersona.permission.roleLabel}
-            </p>
-          </div>
-        </div>
-
-        <button
-          type="button"
-          onClick={() => setShowPersonaSwitcher((v) => !v)}
-          className={cn(
-            "min-h-[44px] px-3 py-1.5 rounded-xl border text-xs font-semibold flex items-center gap-1.5 shrink-0 whitespace-nowrap transition-colors",
-            showPersonaSwitcher
-              ? "bg-[#558BAD] text-white border-[#558BAD]"
-              : "bg-white text-slate-700 border-slate-200 hover:bg-slate-50"
-          )}
-        >
-          <UserCog className="w-3.5 h-3.5" />
-          <span>Đổi vai trò</span>
-        </button>
+      {/* Clean Operational Top App Bar (R1.2.2 §5) */}
+      <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-slate-200 px-4 h-14 flex items-center justify-between gap-3">
+        <h1 className="text-base font-bold text-slate-900 font-display whitespace-nowrap shrink-0">
+          App Quản lý
+        </h1>
+        <span className="text-xs font-medium text-slate-500 truncate">
+          {activePersona.displayName}
+        </span>
       </header>
 
       <div className="p-4 space-y-4 pb-8">
-        {/* PRIMARY OPERATIONAL FOCUS — Active R1.0 Approval Module ("Duyệt Ticket") */}
-        <section className="space-y-2">
-          <div className="flex items-baseline justify-between gap-2 px-0.5">
-            <h2 className="text-sm font-bold text-slate-900 font-display">
-              Phê duyệt chấm công
-            </h2>
-            <span className="text-xs font-semibold text-amber-700 font-mono tabular-nums">
-              {pendingCountInScope} chờ duyệt
-            </span>
-          </div>
+        {/* OPERATIONAL MULTI-DOMAIN APPROVAL GROUPS (R1.2) — Filtered strictly by functional domain permissions */}
+        {MANAGER_APPROVAL_DOMAIN_GROUPS.map((group) => {
+          const groupModules = activeModules.filter((m) => m.groupKey === group.key);
+          if (groupModules.length === 0) return null;
 
-          <div className="space-y-2.5">
-            {activeModules.map((mod) => (
-              <button
-                key={mod.id}
-                type="button"
-                onClick={() => navigate(mod.route)}
-                className="w-full text-left bg-white border border-slate-200 hover:border-[#558BAD] rounded-2xl p-4 transition-all active:scale-[0.99] shadow-xs"
-              >
-                <div className="flex items-center justify-between gap-3">
-                  <div className="flex items-center gap-3 min-w-0">
-                    <div className="w-11 h-11 rounded-xl bg-[#F0F6FA] text-[#558BAD] flex items-center justify-center shrink-0">
-                      <ClipboardCheck className="w-5 h-5" />
-                    </div>
-                    <div className="min-w-0">
-                      <h3 className="text-base font-bold text-slate-900 font-display leading-snug">
-                        {mod.title}
-                      </h3>
-                      <p className="text-xs text-slate-500 mt-0.5 leading-snug">
-                        Xử lý Ticket chấm công trong phạm vi quản lý
-                      </p>
-                    </div>
-                  </div>
-                  <ChevronRight className="w-5 h-5 text-slate-400 shrink-0" />
-                </div>
+          const groupPendingTotal =
+            group.key === "ATTENDANCE_APPROVAL"
+              ? pendingCountInScope
+              : group.key === "SCHEDULE_APPROVAL"
+              ? multiCounters.shiftSwapWaitingManager + multiCounters.srcPending
+              : multiCounters.leavePending + multiCounters.leaveCancelPending;
 
-                {/* Live Scoped Status Summary */}
-                {summary && (
-                  <div className="grid grid-cols-4 gap-2 mt-3.5 pt-3 border-t border-slate-100 text-center">
-                    <div>
-                      <p className="text-lg font-bold font-mono tabular-nums text-amber-600 leading-tight">
-                        {summary.byStatus.PENDING}
-                      </p>
-                      <p className="text-[11px] text-slate-500 mt-0.5">Chờ duyệt</p>
-                    </div>
-                    <div>
-                      <p className="text-lg font-bold font-mono tabular-nums text-emerald-600 leading-tight">
-                        {summary.byStatus.APPROVED}
-                      </p>
-                      <p className="text-[11px] text-slate-500 mt-0.5">Đã duyệt</p>
-                    </div>
-                    <div>
-                      <p className="text-lg font-bold font-mono tabular-nums text-red-600 leading-tight">
-                        {summary.byStatus.REJECTED}
-                      </p>
-                      <p className="text-[11px] text-slate-500 mt-0.5">Từ chối</p>
-                    </div>
-                    <div>
-                      <p className="text-lg font-bold font-mono tabular-nums text-slate-600 leading-tight">
-                        {summary.byStatus.CANCELLED}
-                      </p>
-                      <p className="text-[11px] text-slate-500 mt-0.5">Đã hủy</p>
-                    </div>
-                  </div>
-                )}
-              </button>
-            ))}
-          </div>
-        </section>
-
-        {/* Concise Manager Scope & Permission Summary (All role & scope info preserved visibly) */}
-        <section className="bg-white border border-slate-200 rounded-2xl p-4 space-y-2.5 text-xs">
-          <div className="flex items-center gap-3 min-w-0">
-            <div className="w-10 h-10 rounded-xl bg-[#558BAD] text-white font-display font-bold text-xs flex items-center justify-center shrink-0">
-              {activePersona.avatarInitials}
-            </div>
-            <div className="min-w-0">
-              <p className="text-sm font-bold text-slate-900 truncate">
-                {activePersona.displayName}
-              </p>
-              <p className="text-xs text-slate-500 truncate">{activePersona.title}</p>
-            </div>
-          </div>
-
-          <div className="pt-2.5 border-t border-slate-100 space-y-2">
-            <div className="flex items-start gap-2 text-slate-700">
-              <Building2 className="w-4 h-4 text-[#558BAD] shrink-0 mt-0.5" />
-              <div className="min-w-0">
-                <span className="text-slate-500">Phạm vi quản lý: </span>
-                <strong className="text-slate-900 break-words">
-                  {activePersona.dataScope.scopeSummaryLabel}
-                </strong>
+          return (
+            <section key={group.key} className="space-y-2">
+              <div className="flex items-baseline justify-between gap-2 px-0.5">
+                <h2 className="text-sm font-bold text-slate-900 font-display">
+                  {group.title}
+                </h2>
+                <span className="text-xs font-semibold text-amber-700 font-mono tabular-nums">
+                  {groupPendingTotal} chờ duyệt
+                </span>
               </div>
-            </div>
-            <div className="flex items-start gap-2 text-slate-700">
-              <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-              <div className="text-slate-600 leading-snug">
-                {activePersona.permission.canApproveTickets
-                  ? "Quyền xử lý: Duyệt · Từ chối ngoại lệ · Từ chối toàn bộ công ca"
-                  : "Quyền hạn: Chỉ xem — Không thể duyệt hoặc từ chối"}
-                {activePersona.permission.canControlledCorrection
-                  ? " · Điều chỉnh có kiểm soát"
-                  : ""}
-              </div>
-            </div>
-          </div>
-        </section>
 
-        {/* Expandable Persona Switcher when toggled from header (Non-destructive role switch only) */}
-        {showPersonaSwitcher && (
-          <section className="bg-white border border-[#558BAD]/40 rounded-2xl p-4 space-y-3">
-            <div className="min-w-0">
-              <h2 className="text-xs font-bold text-slate-900">
-                Chuyển vai trò kiểm thử (QA / DEMO)
-              </h2>
-              <p className="text-[11px] text-slate-500 mt-0.5">
-                Mô phỏng phân quyền và phạm vi dữ liệu mà không làm mất trạng thái Ticket đã xử lý
-              </p>
-            </div>
+              <div className="space-y-2.5">
+                {groupModules.map((mod) => {
+                  const IconComp =
+                    mod.id === "attendance_ticket_approval"
+                      ? ClipboardCheck
+                      : mod.id === "shift_swap_approval"
+                      ? ArrowLeftRight
+                      : mod.id === "shift_cancellation_approval"
+                      ? CalendarX2
+                      : CalendarOff;
 
-            <div className="space-y-1.5">
-              {personas.map((p) => {
-                const isActive = p.id === activePersona.id;
-                return (
-                  <button
-                    key={p.id}
-                    type="button"
-                    onClick={() => handleSelectPersona(p.id)}
-                    className={cn(
-                      "w-full text-left p-3 rounded-xl border transition-colors min-h-[44px]",
-                      isActive
-                        ? "border-[#558BAD] bg-[#F0F6FA]"
-                        : "border-slate-200 bg-white hover:bg-slate-50"
-                    )}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-bold text-slate-900">{p.displayName}</span>
-                      <span className="text-[11px] font-semibold text-[#446E8A] shrink-0">
-                        {p.permission.roleLabel}
-                      </span>
+                  return (
+                    <div
+                      key={mod.id}
+                      className="w-full bg-white border border-slate-200 hover:border-[#558BAD] rounded-2xl p-4 transition-all shadow-xs"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => navigate(mod.route)}
+                        className="w-full text-left active:scale-[0.99]"
+                      >
+                        <div className="flex items-center justify-between gap-3">
+                          <div className="flex items-center gap-3 min-w-0">
+                            <div className="w-11 h-11 rounded-xl bg-[#F0F6FA] text-[#558BAD] flex items-center justify-center shrink-0">
+                              <IconComp className="w-5 h-5" />
+                            </div>
+                            <div className="min-w-0">
+                              <h3 className="text-base font-bold text-slate-900 font-display leading-snug">
+                                {mod.title}
+                              </h3>
+                              <p className="text-xs text-slate-500 mt-0.5 leading-snug">
+                                {mod.subtitle}
+                              </p>
+                            </div>
+                          </div>
+                          <ChevronRight className="w-5 h-5 text-slate-400 shrink-0" />
+                        </div>
+
+                        {/* Live Scoped Status Summary per Domain */}
+                        {mod.id === "attendance_ticket_approval" && summary && (
+                          <div className="grid grid-cols-4 gap-2 mt-3.5 pt-3 border-t border-slate-100 text-center">
+                            <div>
+                              <p className="text-lg font-bold font-mono tabular-nums text-amber-600 leading-tight">
+                                {summary.byStatus.PENDING}
+                              </p>
+                              <p className="text-[11px] text-slate-500 mt-0.5">Chờ duyệt</p>
+                            </div>
+                            <div>
+                              <p className="text-lg font-bold font-mono tabular-nums text-emerald-600 leading-tight">
+                                {summary.byStatus.APPROVED}
+                              </p>
+                              <p className="text-[11px] text-slate-500 mt-0.5">Đã duyệt</p>
+                            </div>
+                            <div>
+                              <p className="text-lg font-bold font-mono tabular-nums text-red-600 leading-tight">
+                                {summary.byStatus.REJECTED}
+                              </p>
+                              <p className="text-[11px] text-slate-500 mt-0.5">Từ chối</p>
+                            </div>
+                            <div>
+                              <p className="text-lg font-bold font-mono tabular-nums text-slate-600 leading-tight">
+                                {summary.byStatus.CANCELLED}
+                              </p>
+                              <p className="text-[11px] text-slate-500 mt-0.5">Đã hủy</p>
+                            </div>
+                          </div>
+                        )}
+
+                        {mod.id === "shift_swap_approval" && (
+                          <div className="grid grid-cols-3 gap-2 mt-3.5 pt-3 border-t border-slate-100 text-center">
+                            <div>
+                              <p className="text-lg font-bold font-mono tabular-nums text-amber-600 leading-tight">
+                                {multiCounters.shiftSwapWaitingManager}
+                              </p>
+                              <p className="text-[11px] text-slate-500 mt-0.5">Chờ Quản lý</p>
+                            </div>
+                            <div>
+                              <p className="text-lg font-bold font-mono tabular-nums text-[#558BAD] leading-tight">
+                                {multiCounters.shiftSwapWaitingPeer}
+                              </p>
+                              <p className="text-[11px] text-slate-500 mt-0.5">Chờ người nhận</p>
+                            </div>
+                            <div>
+                              <p className="text-lg font-bold font-mono tabular-nums text-slate-700 leading-tight">
+                                {multiCounters.shiftSwapTotal}
+                              </p>
+                              <p className="text-[11px] text-slate-500 mt-0.5">Trong phạm vi</p>
+                            </div>
+                          </div>
+                        )}
+
+                        {mod.id === "shift_cancellation_approval" && (
+                          <div className="grid grid-cols-2 gap-2 mt-3.5 pt-3 border-t border-slate-100 text-center">
+                            <div>
+                              <p className="text-lg font-bold font-mono tabular-nums text-amber-600 leading-tight">
+                                {multiCounters.srcPending}
+                              </p>
+                              <p className="text-[11px] text-slate-500 mt-0.5">Chờ duyệt</p>
+                            </div>
+                            <div>
+                              <p className="text-lg font-bold font-mono tabular-nums text-slate-700 leading-tight">
+                                {multiCounters.srcTotal}
+                              </p>
+                              <p className="text-[11px] text-slate-500 mt-0.5">Trong phạm vi</p>
+                            </div>
+                          </div>
+                        )}
+
+                        {mod.id === "leave_approval" && (
+                          <div
+                            className={cn(
+                              "grid gap-2 mt-3.5 pt-3 border-t border-slate-100 text-center",
+                              canViewLeaveSubModule(activePersona.permission) &&
+                                canViewLeaveCancelSubModule(
+                                  activePersona.permission
+                                )
+                                ? "grid-cols-2"
+                                : "grid-cols-1"
+                            )}
+                          >
+                            {canViewLeaveSubModule(activePersona.permission) && (
+                              <div>
+                                <p className="text-lg font-bold font-mono tabular-nums text-amber-600 leading-tight">
+                                  {multiCounters.leavePending}
+                                </p>
+                                <p className="text-[11px] text-slate-500 mt-0.5">
+                                  Đơn nghỉ chờ duyệt
+                                </p>
+                              </div>
+                            )}
+                            {canViewLeaveCancelSubModule(
+                              activePersona.permission
+                            ) && (
+                              <div>
+                                <p className="text-lg font-bold font-mono tabular-nums text-[#558BAD] leading-tight">
+                                  {multiCounters.leaveCancelPending}
+                                </p>
+                                <p className="text-[11px] text-slate-500 mt-0.5">
+                                  Đơn hủy phép chờ duyệt
+                                </p>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </button>
                     </div>
-                    <p className="text-[11px] text-slate-600 mt-0.5 leading-snug">
-                      {p.description}
-                    </p>
-                  </button>
-                );
-              })}
-            </div>
-          </section>
-        )}
+                  );
+                })}
+              </div>
+            </section>
+          );
+        })}
 
         {/* COLLAPSIBLE QA TOOLING SECTION — 3-Level Scenario-First QA Launcher */}
         <section
@@ -349,7 +376,7 @@ export default function ManagerWorkspaceHub() {
                   Công cụ kiểm thử
                 </p>
                 <p className="text-[11px] text-slate-500 truncate">
-                  Danh mục SC-01 – SC-30 · Kiểm thử tích hợp · Quản trị dữ liệu
+                  Danh mục {multiDomainCtx?.manifests.length ?? 104} kịch bản đa miền · Kiểm thử tích hợp · Quản trị dữ liệu
                 </p>
               </div>
             </div>
@@ -400,6 +427,38 @@ export default function ManagerWorkspaceHub() {
                     >
                       <span className="truncate">
                         Mở danh mục 30 kịch bản nghiệp vụ (SC-01 – SC-30)
+                      </span>
+                      <ChevronRight className="w-4 h-4 shrink-0" />
+                    </button>
+                  </div>
+
+                  {/* 1B. R1.2 Multi-Domain QC Controller Entry (104 Canonical Scenarios across 6 Groups) */}
+                  <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
+                    <div className="space-y-1">
+                      <div className="flex items-center gap-1.5 text-[11px] font-medium text-[#446E8A]">
+                        <Gauge className="w-3.5 h-3.5 shrink-0" />
+                        <span>Bộ điều khiển Kiểm thử Đa miền R1.2</span>
+                      </div>
+                      <h3 className="text-sm font-bold text-slate-900 font-display leading-snug">
+                        Danh mục 104 kịch bản chuẩn Đa miền (SC · SW · SRC · LV · LVC · XDOM)
+                      </h3>
+                      <p className="text-xs text-slate-600 leading-relaxed">
+                        Mở Bộ điều khiển QC độc lập để chạy kiểm thử tự động, đối chiếu dữ liệu
+                        trước/sau (Before/After Diff) và đặt lại dữ liệu cô lập từng miền mà không
+                        ảnh hưởng SC-01..SC-30.
+                      </p>
+                      <p className="text-[11px] text-slate-500 font-mono tabular-nums pt-0.5">
+                        30 SC · 15 SW · 15 SRC · 24 LV · 12 LVC · 8 XDOM
+                      </p>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => navigate("/manager/qc")}
+                      className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold flex items-center justify-between gap-2 transition-colors"
+                    >
+                      <span className="truncate">
+                        Mở Bộ điều khiển Kiểm thử Đa miền (/manager/qc)
                       </span>
                       <ChevronRight className="w-4 h-4 shrink-0" />
                     </button>
