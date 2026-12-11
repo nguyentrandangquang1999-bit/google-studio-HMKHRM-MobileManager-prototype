@@ -294,6 +294,21 @@ export function createInitialMultiDomainSeed(): MultiDomainInitialStateSeed {
       activeWorkingBranchNames: ["HMK Nguyễn Trãi", "HMK Cầu Giấy"],
       activeSkillTags: ["CASHIER", "SALES_ADVISOR"],
     },
+    {
+      employeeId: "EMP-ZEROBAL",
+      employeeCode: "NV112",
+      employeeName: "Trần Quốc Bảo",
+      roleTitle: "Nhân viên Thu ngân (Quỹ phép vừa hết sau ca sáng)",
+      status: "ACTIVE",
+      employmentStage: "OFFICIAL",
+      primaryBranchId: "br-nt",
+      primaryBranchName: "HMK Nguyễn Trãi",
+      clusterId: "CL-HN-01",
+      regionId: "REG-NORTH",
+      activeWorkingBranchIds: ["br-nt"],
+      activeWorkingBranchNames: ["HMK Nguyễn Trãi"],
+      activeSkillTags: ["CASHIER"],
+    },
   ];
 
   const policyRules: LeavePolicyVersionShiftRule[] = [
@@ -340,6 +355,15 @@ export function createInitialMultiDomainSeed(): MultiDomainInitialStateSeed {
       globalShiftId: "GS-UNCONFIGURED",
       /** LV-08: Missing standardLeaveMinutes config -> blocks conversion without 480 fallback */
       standardLeaveMinutes: null,
+      minimumLeaveBlockThousandths: 500,
+      roundingRule: "EXACT_RATIO",
+      allowNegativeBalance: false,
+    },
+    {
+      policyVersionId: "LP-R2-2026-V2",
+      policyVersionLabel: "Chính sách phép R2.0 (2026-V2 — hiệu lực mới)",
+      globalShiftId: "GS-STD-8H",
+      standardLeaveMinutes: 480,
       minimumLeaveBlockThousandths: 500,
       roundingRule: "EXACT_RATIO",
       allowNegativeBalance: false,
@@ -779,6 +803,190 @@ export function createInitialMultiDomainSeed(): MultiDomainInitialStateSeed {
       }),
     }),
     makeShift({ shiftInstanceId: "SH-XDOM-07", businessWorkDate: "07/12/2026", businessWorkDateIso: "2026-12-07" }),
+    // R1.2.3 FRS-driven expansion shifts (isolated dates so baseline scenarios remain 100% untouched)
+    makeShift({
+      shiftInstanceId: "SH-SW-16",
+      businessWorkDate: "15/12/2026",
+      businessWorkDateIso: "2026-12-15",
+      payrollPeriodId: "PP-2026-12",
+      payrollPeriodLabel: "Kỳ công T12/2026",
+      payrollPeriodStatus: "OPEN",
+    }),
+    makeShift({
+      shiftInstanceId: "SH-SW-17",
+      businessWorkDate: "24/10/2026",
+      businessWorkDateIso: "2026-10-24",
+      payrollPeriodId: "PP-2026-10",
+      payrollPeriodLabel: "Kỳ công T10/2026 (Đã khóa)",
+      payrollPeriodStatus: "LOCKED",
+    }),
+    makeShift({
+      shiftInstanceId: "SH-SRC-16",
+      businessWorkDate: "16/12/2026",
+      businessWorkDateIso: "2026-12-16",
+      publishState: "PENDING_APPROVAL",
+      payrollPeriodId: "PP-2026-12",
+      payrollPeriodLabel: "Kỳ công T12/2026",
+      payrollPeriodStatus: "OPEN",
+      skillQuotas: makeQuotas({
+        CASHIER: { totalQuota: 2, officialHeldCount: 1, availableSlots: 1 },
+      }),
+    }),
+    makeShift({
+      shiftInstanceId: "SH-SRC-17",
+      businessWorkDate: "17/12/2026",
+      businessWorkDateIso: "2026-12-17",
+      publishState: "PENDING_APPROVAL",
+      payrollPeriodId: "PP-2026-12",
+      payrollPeriodLabel: "Kỳ công T12/2026",
+      payrollPeriodStatus: "OPEN",
+      skillQuotas: makeQuotas({
+        CASHIER: { totalQuota: 2, officialHeldCount: 1, availableSlots: 1 },
+      }),
+    }),
+    makeShift({
+      shiftInstanceId: "SH-SRC-18",
+      businessWorkDate: "18/12/2026",
+      businessWorkDateIso: "2026-12-18",
+      publishState: "PENDING_APPROVAL",
+      payrollPeriodId: "PP-2026-12",
+      payrollPeriodLabel: "Kỳ công T12/2026",
+      payrollPeriodStatus: "OPEN",
+      skillQuotas: makeQuotas({
+        CASHIER: { totalQuota: 2, officialHeldCount: 1, availableSlots: 1 },
+      }),
+    }),
+    makeShift({
+      shiftInstanceId: "SH-LV-25A",
+      shiftCode: "CA-SANG-8H",
+      shiftName: "Ca Sáng Tiêu chuẩn (06:00 - 14:00)",
+      startTime: "06:00",
+      endTime: "14:00",
+      businessWorkDate: "15/12/2026",
+      businessWorkDateIso: "2026-12-15",
+      payrollPeriodId: "PP-2026-12",
+      payrollPeriodLabel: "Kỳ công T12/2026",
+      payrollPeriodStatus: "OPEN",
+    }),
+    makeShift({
+      shiftInstanceId: "SH-LV-25B",
+      shiftCode: "CA-CHIEU-8H",
+      shiftName: "Ca Chiều Tiêu chuẩn (14:00 - 22:00)",
+      startTime: "14:00",
+      endTime: "22:00",
+      businessWorkDate: "15/12/2026",
+      businessWorkDateIso: "2026-12-15",
+      payrollPeriodId: "PP-2026-12",
+      payrollPeriodLabel: "Kỳ công T12/2026",
+      payrollPeriodStatus: "OPEN",
+    }),
+    makeShift({
+      shiftInstanceId: "SH-LV-26A",
+      globalShiftId: "GS-HALF-4H",
+      shiftCode: "CA-NGAN-SANG",
+      shiftName: "Ca Ngắn Sáng (07:00 - 11:00)",
+      startTime: "07:00",
+      endTime: "11:00",
+      durationMinutes: 240,
+      businessWorkDate: "16/12/2026",
+      businessWorkDateIso: "2026-12-16",
+      payrollPeriodId: "PP-2026-12",
+      payrollPeriodLabel: "Kỳ công T12/2026",
+      payrollPeriodStatus: "OPEN",
+    }),
+    makeShift({
+      shiftInstanceId: "SH-LV-26B",
+      globalShiftId: "GS-HALF-4H",
+      shiftCode: "CA-NGAN-TRUA",
+      shiftName: "Ca Ngắn Trưa (12:00 - 16:00)",
+      startTime: "12:00",
+      endTime: "16:00",
+      durationMinutes: 240,
+      businessWorkDate: "16/12/2026",
+      businessWorkDateIso: "2026-12-16",
+      payrollPeriodId: "PP-2026-12",
+      payrollPeriodLabel: "Kỳ công T12/2026",
+      payrollPeriodStatus: "OPEN",
+    }),
+    makeShift({
+      shiftInstanceId: "SH-LV-26C",
+      globalShiftId: "GS-HALF-4H",
+      shiftCode: "CA-NGAN-TOI",
+      shiftName: "Ca Ngắn Tối (17:00 - 21:00)",
+      startTime: "17:00",
+      endTime: "21:00",
+      durationMinutes: 240,
+      businessWorkDate: "16/12/2026",
+      businessWorkDateIso: "2026-12-16",
+      payrollPeriodId: "PP-2026-12",
+      payrollPeriodLabel: "Kỳ công T12/2026",
+      payrollPeriodStatus: "OPEN",
+    }),
+    makeShift({
+      shiftInstanceId: "SH-LV-27",
+      businessWorkDate: "17/12/2026",
+      businessWorkDateIso: "2026-12-17",
+      payrollPeriodId: "PP-2026-12",
+      payrollPeriodLabel: "Kỳ công T12/2026",
+      payrollPeriodStatus: "OPEN",
+    }),
+    makeShift({
+      shiftInstanceId: "SH-LV-28",
+      shiftCode: "CA-10H-CHUA-CHUAN",
+      shiftName: "Ca 10h gán nhầm cấu hình 8h (08:00 - 18:00)",
+      startTime: "08:00",
+      endTime: "18:00",
+      durationMinutes: 600,
+      businessWorkDate: "18/12/2026",
+      businessWorkDateIso: "2026-12-18",
+      payrollPeriodId: "PP-2026-12",
+      payrollPeriodLabel: "Kỳ công T12/2026",
+      payrollPeriodStatus: "OPEN",
+    }),
+    makeShift({
+      shiftInstanceId: "SH-LVC-13A",
+      shiftCode: "CA-SANG-8H",
+      shiftName: "Ca Sáng Tiêu chuẩn (06:00 - 14:00)",
+      startTime: "06:00",
+      endTime: "14:00",
+      businessWorkDate: "19/12/2026",
+      businessWorkDateIso: "2026-12-19",
+      payrollPeriodId: "PP-2026-12",
+      payrollPeriodLabel: "Kỳ công T12/2026",
+      payrollPeriodStatus: "OPEN",
+    }),
+    makeShift({
+      shiftInstanceId: "SH-LVC-13B",
+      shiftCode: "CA-CHIEU-8H",
+      shiftName: "Ca Chiều Tiêu chuẩn (14:00 - 22:00)",
+      startTime: "14:00",
+      endTime: "22:00",
+      businessWorkDate: "19/12/2026",
+      businessWorkDateIso: "2026-12-19",
+      payrollPeriodId: "PP-2026-12",
+      payrollPeriodLabel: "Kỳ công T12/2026",
+      payrollPeriodStatus: "OPEN",
+    }),
+    makeShift({
+      shiftInstanceId: "SH-LVC-14",
+      businessWorkDate: "20/12/2026",
+      businessWorkDateIso: "2026-12-20",
+      payrollPeriodId: "PP-2026-12",
+      payrollPeriodLabel: "Kỳ công T12/2026",
+      payrollPeriodStatus: "OPEN",
+    }),
+    makeShift({
+      shiftInstanceId: "SH-XDOM-09",
+      businessWorkDate: "21/12/2026",
+      businessWorkDateIso: "2026-12-21",
+      publishState: "PENDING_APPROVAL",
+      payrollPeriodId: "PP-2026-12",
+      payrollPeriodLabel: "Kỳ công T12/2026",
+      payrollPeriodStatus: "OPEN",
+      skillQuotas: makeQuotas({
+        CASHIER: { totalQuota: 2, officialHeldCount: 1, availableSlots: 1 },
+      }),
+    }),
   ];
 
   const registrations: OperationalShiftRegistration[] = [
@@ -984,6 +1192,50 @@ export function createInitialMultiDomainSeed(): MultiDomainInitialStateSeed {
       consumedOfficialQuotaSlot: false,
       registeredAtDisplay: "10/11/2026 09:15",
     },
+    {
+      registrationId: "REG-SRC-16",
+      shiftInstanceId: "SH-SRC-16",
+      employeeId: "EMP-A01",
+      requestedSkillTagId: "CASHIER",
+      requestedSkillLabelVi: "Thu ngân",
+      status: "PENDING",
+      origin: "MANUAL_REGISTRATION",
+      consumedOfficialQuotaSlot: true,
+      registeredAtDisplay: "10/11/2026 09:20",
+    },
+    {
+      registrationId: "REG-SRC-17",
+      shiftInstanceId: "SH-SRC-17",
+      employeeId: "EMP-A01",
+      requestedSkillTagId: "CASHIER",
+      requestedSkillLabelVi: "Thu ngân",
+      status: "PENDING",
+      origin: "MANUAL_REGISTRATION",
+      consumedOfficialQuotaSlot: true,
+      registeredAtDisplay: "10/11/2026 09:25",
+    },
+    {
+      registrationId: "REG-SRC-18",
+      shiftInstanceId: "SH-SRC-18",
+      employeeId: "EMP-B01",
+      requestedSkillTagId: "CASHIER",
+      requestedSkillLabelVi: "Thu ngân",
+      status: "PENDING",
+      origin: "MANUAL_REGISTRATION",
+      consumedOfficialQuotaSlot: true,
+      registeredAtDisplay: "10/11/2026 09:30",
+    },
+    {
+      registrationId: "REG-XDOM-09",
+      shiftInstanceId: "SH-XDOM-09",
+      employeeId: "EMP-A01",
+      requestedSkillTagId: "CASHIER",
+      requestedSkillLabelVi: "Thu ngân",
+      status: "PENDING",
+      origin: "MANUAL_REGISTRATION",
+      consumedOfficialQuotaSlot: true,
+      registeredAtDisplay: "10/11/2026 09:35",
+    },
   ];
 
   const makeAssignment = (
@@ -1007,7 +1259,11 @@ export function createInitialMultiDomainSeed(): MultiDomainInitialStateSeed {
     makeAssignment("ASG-SW-01", "SH-SW-01", "EMP-A01", "CASHIER"),
     makeAssignment("ASG-SW-02", "SH-SW-02", "EMP-A01", "CASHIER"),
     makeAssignment("ASG-SW-03", "SH-SW-03", "EMP-A01", "CASHIER"),
-    makeAssignment("ASG-SW-04", "SH-SW-04", "EMP-B01", "CASHIER"), // already transferred
+    {
+      ...makeAssignment("ASG-SW-04", "SH-SW-04", "EMP-B01", "CASHIER"),
+      assignedAtDisplay: "09/11/2026 15:20",
+      sourceNote: "Chuyển nhượng từ Lê Minh Tuấn qua SW-2026-004",
+    }, // already transferred
     makeAssignment("ASG-SW-05", "SH-SW-05", "EMP-A01", "CASHIER"),
     makeAssignment("ASG-SW-06", "SH-SW-06", "EMP-A01", "CASHIER"),
     makeAssignment("ASG-SW-07", "SH-SW-07", "EMP-A01", "CASHIER"),
@@ -1070,6 +1326,26 @@ export function createInitialMultiDomainSeed(): MultiDomainInitialStateSeed {
     makeAssignment("ASG-XDOM-03B", "SH-XDOM-03B", "EMP-B01", "CASHIER"),
     makeAssignment("ASG-XDOM-04-OLD", "SH-XDOM-04", "EMP-A01", "CASHIER"),
     makeAssignment("ASG-XDOM-07", "SH-XDOM-07", "EMP-B01", "CASHIER"),
+    // R1.2.3 FRS expansion assignments
+    makeAssignment("ASG-SW-16-OLD", "SH-SW-16", "EMP-A01", "CASHIER", "TRANSFERRED_BY_SWAP"),
+    {
+      ...makeAssignment("ASG-SW-16", "SH-SW-16", "EMP-B01", "CASHIER", "ACTIVE"),
+      assignedAtDisplay: "09/11/2026 17:00",
+      sourceNote: "Chuyển nhượng từ Lê Minh Tuấn qua SW-2026-016P",
+      previousAssignmentId: "ASG-SW-16-OLD",
+      originSwapRequestId: "SW-SUP-16-PRIOR",
+    },
+    makeAssignment("ASG-SW-17", "SH-SW-17", "EMP-A01", "CASHIER", "ACTIVE"),
+    makeAssignment("ASG-LV-25A", "SH-LV-25A", "EMP-ZEROBAL", "CASHIER", "REMOVED_BY_LEAVE"),
+    makeAssignment("ASG-LV-25B", "SH-LV-25B", "EMP-ZEROBAL", "CASHIER", "ACTIVE"),
+    makeAssignment("ASG-LV-26A", "SH-LV-26A", "EMP-A01", "CASHIER", "ACTIVE"),
+    makeAssignment("ASG-LV-26B", "SH-LV-26B", "EMP-A01", "CASHIER", "ACTIVE"),
+    makeAssignment("ASG-LV-26C", "SH-LV-26C", "EMP-A01", "CASHIER", "ACTIVE"),
+    makeAssignment("ASG-LV-27", "SH-LV-27", "EMP-B01", "CASHIER", "ACTIVE"),
+    makeAssignment("ASG-LV-28", "SH-LV-28", "EMP-A01", "CASHIER", "ACTIVE"),
+    makeAssignment("ASG-LVC-13A", "SH-LVC-13A", "EMP-B01", "CASHIER", "REMOVED_BY_LEAVE"),
+    makeAssignment("ASG-LVC-13B", "SH-LVC-13B", "EMP-B01", "CASHIER", "ACTIVE"),
+    makeAssignment("ASG-LVC-14", "SH-LVC-14", "EMP-A01", "CASHIER", "ACTIVE"),
   ];
 
   // Shift Swaps: SW-01..SW-15 + linked LV-22 / LV-11 / XDOM swaps
@@ -1107,6 +1383,8 @@ export function createInitialMultiDomainSeed(): MultiDomainInitialStateSeed {
     timeFenceSatisfied: p.timeFenceSatisfied ?? true,
     timeFenceDeadlineDisplay:
       p.timeFenceDeadlineDisplay ?? "Trước giờ vào ca 4 giờ",
+    timeFenceLeadMinutes: p.timeFenceLeadMinutes ?? 240,
+    simulatedBusinessClockIso: p.simulatedBusinessClockIso ?? null,
     laborBudgetExceededAtBranch: p.laborBudgetExceededAtBranch ?? false,
     employeeReason:
       p.employeeReason ??
@@ -1116,6 +1394,9 @@ export function createInitialMultiDomainSeed(): MultiDomainInitialStateSeed {
     decidedByName: p.decidedByName ?? null,
     decidedByRole: p.decidedByRole ?? null,
     decidedAtDisplay: p.decidedAtDisplay ?? null,
+    decidedBusinessClockIso: p.decidedBusinessClockIso ?? null,
+    decidedActualExecutedAtDisplay: p.decidedActualExecutedAtDisplay ?? null,
+    notificationDeliveryRecord: p.notificationDeliveryRecord ?? null,
     autoCloseReasonVi: p.autoCloseReasonVi ?? null,
     auditTrail: p.auditTrail ?? [
       {
@@ -1183,10 +1464,44 @@ export function createInitialMultiDomainSeed(): MultiDomainInitialStateSeed {
       sourceAssignmentId: "ASG-SW-04",
       requesterEmployeeId: "EMP-A01",
       recipientEmployeeId: "EMP-B01",
+      submittedAtDisplay: "09/11/2026 09:00",
+      peerAcceptedAtDisplay: "09/11/2026 09:30",
       managerDecisionNote: "Đã kiểm tra kỹ năng Thu ngân phù hợp, đồng ý đổi ca.",
       decidedByName: "Nguyễn Minh Anh",
       decidedByRole: "Cửa hàng trưởng (CHT)",
       decidedAtDisplay: "09/11/2026 15:20",
+      decidedBusinessClockIso: "2026-11-09T15:20:00+07:00",
+      auditTrail: [
+        {
+          eventId: "AUD-SW-REQ-004-1",
+          atDisplay: "09/11/2026 09:00",
+          actorName: "Lê Minh Tuấn",
+          actorRole: "Nhân viên",
+          actionLabelVi: "Gửi yêu cầu đổi ca",
+          detailVi: "Tạo yêu cầu chuyển nhượng ca đã phát hành (Chờ đồng nghiệp).",
+          tone: "NEUTRAL",
+        },
+        {
+          eventId: "AUD-SW-REQ-004-2",
+          atDisplay: "09/11/2026 09:30",
+          actorName: "Phạm Thu Trang",
+          actorRole: "Nhân viên",
+          actionLabelVi: "Người nhận đồng ý nhận ca",
+          detailVi:
+            "Xác nhận đồng ý nhận ca chuyển nhượng (Chờ đồng nghiệp → Chờ quản lý duyệt).",
+          tone: "SUCCESS",
+        },
+        {
+          eventId: "AUD-SW-REQ-004-3",
+          atDisplay: "09/11/2026 15:20",
+          actorName: "Nguyễn Minh Anh",
+          actorRole: "Cửa hàng trưởng (CHT)",
+          actionLabelVi: "Quản lý duyệt đổi ca",
+          detailVi:
+            "Chuyển trạng thái Chờ quản lý duyệt → Đã duyệt (WAITING_MANAGER → APPROVED). Chuyển phân công ASG-SW-04 (Thu ngân) từ Lê Minh Tuấn sang Phạm Thu Trang. Ghi chú: Đã kiểm tra kỹ năng Thu ngân phù hợp, đồng ý đổi ca.",
+          tone: "SUCCESS",
+        },
+      ],
     }),
     makeSwap({
       requestId: "SW-REQ-005",
@@ -1198,10 +1513,44 @@ export function createInitialMultiDomainSeed(): MultiDomainInitialStateSeed {
       sourceAssignmentId: "ASG-SW-05",
       requesterEmployeeId: "EMP-A01",
       recipientEmployeeId: "EMP-B01",
+      submittedAtDisplay: "09/11/2026 09:00",
+      peerAcceptedAtDisplay: "09/11/2026 09:30",
       managerDecisionNote: "Cần nhân sự chính trực quầy kiểm kê đầu ngày.",
       decidedByName: "Nguyễn Minh Anh",
       decidedByRole: "Cửa hàng trưởng (CHT)",
       decidedAtDisplay: "09/11/2026 16:10",
+      decidedBusinessClockIso: "2026-11-09T16:10:00+07:00",
+      auditTrail: [
+        {
+          eventId: "AUD-SW-REQ-005-1",
+          atDisplay: "09/11/2026 09:00",
+          actorName: "Lê Minh Tuấn",
+          actorRole: "Nhân viên",
+          actionLabelVi: "Gửi yêu cầu đổi ca",
+          detailVi: "Tạo yêu cầu chuyển nhượng ca đã phát hành (Chờ đồng nghiệp).",
+          tone: "NEUTRAL",
+        },
+        {
+          eventId: "AUD-SW-REQ-005-2",
+          atDisplay: "09/11/2026 09:30",
+          actorName: "Phạm Thu Trang",
+          actorRole: "Nhân viên",
+          actionLabelVi: "Người nhận đồng ý nhận ca",
+          detailVi:
+            "Xác nhận đồng ý nhận ca chuyển nhượng (Chờ đồng nghiệp → Chờ quản lý duyệt).",
+          tone: "SUCCESS",
+        },
+        {
+          eventId: "AUD-SW-REQ-005-3",
+          atDisplay: "09/11/2026 16:10",
+          actorName: "Nguyễn Minh Anh",
+          actorRole: "Cửa hàng trưởng (CHT)",
+          actionLabelVi: "Quản lý từ chối đổi ca",
+          detailVi:
+            "Chuyển trạng thái Chờ quản lý duyệt → Đã từ chối (WAITING_MANAGER → REJECTED). Giữ nguyên phân công ASG-SW-05 (Thu ngân) cho Lê Minh Tuấn. Lý do từ chối: Cần nhân sự chính trực quầy kiểm kê đầu ngày.",
+          tone: "DANGER",
+        },
+      ],
     }),
     makeSwap({
       requestId: "SW-REQ-006",
@@ -1268,6 +1617,7 @@ export function createInitialMultiDomainSeed(): MultiDomainInitialStateSeed {
       status: "WAITING_MANAGER",
       timeFenceSatisfied: false,
       timeFenceDeadlineDisplay: "Đã quá hạn mốc khóa đổi ca (14/11/2026 04:00)",
+      simulatedBusinessClockIso: "2026-11-14T05:30:00+07:00",
       shiftInstanceId: "SH-SW-12",
       sourceAssignmentId: "ASG-SW-12",
       requesterEmployeeId: "EMP-A01",
@@ -1365,6 +1715,80 @@ export function createInitialMultiDomainSeed(): MultiDomainInitialStateSeed {
       sourceAssignmentId: "ASG-XDOM-04-OLD",
       requesterEmployeeId: "EMP-A01",
       recipientEmployeeId: "EMP-B01",
+    }),
+    // SW-16: Prior approved swap A -> B + new subsequent one-way swap B -> C (no undo swap)
+    makeSwap({
+      requestId: "SW-SUP-16-PRIOR",
+      requestCode: "SW-2026-016P",
+      status: "APPROVED",
+      version: 2,
+      shiftInstanceId: "SH-SW-16",
+      sourceAssignmentId: "ASG-SW-16-OLD",
+      requesterEmployeeId: "EMP-A01",
+      recipientEmployeeId: "EMP-B01",
+      submittedAtDisplay: "09/11/2026 08:30",
+      peerAcceptedAtDisplay: "09/11/2026 09:15",
+      managerDecisionNote: "Đã duyệt chuyển ca lần 1 từ Lê Minh Tuấn sang Phạm Thu Trang (không có chức năng hoàn tác đổi ca).",
+      decidedByName: "Nguyễn Minh Anh",
+      decidedByRole: "Cửa hàng trưởng (CHT)",
+      decidedAtDisplay: "09/11/2026 17:00",
+      decidedBusinessClockIso: "2026-11-09T17:00:00+07:00",
+      auditTrail: [
+        {
+          eventId: "AUD-SW-SUP-16-PRIOR-1",
+          atDisplay: "09/11/2026 08:30",
+          actorName: "Lê Minh Tuấn",
+          actorRole: "Nhân viên",
+          actionLabelVi: "Gửi yêu cầu đổi ca",
+          detailVi: "Tạo yêu cầu chuyển nhượng ca đã phát hành (Chờ đồng nghiệp).",
+          tone: "NEUTRAL",
+        },
+        {
+          eventId: "AUD-SW-SUP-16-PRIOR-2",
+          atDisplay: "09/11/2026 09:15",
+          actorName: "Phạm Thu Trang",
+          actorRole: "Nhân viên",
+          actionLabelVi: "Người nhận đồng ý nhận ca",
+          detailVi:
+            "Xác nhận đồng ý nhận ca chuyển nhượng (Chờ đồng nghiệp → Chờ quản lý duyệt).",
+          tone: "SUCCESS",
+        },
+        {
+          eventId: "AUD-SW-SUP-16-PRIOR-3",
+          atDisplay: "09/11/2026 17:00",
+          actorName: "Nguyễn Minh Anh",
+          actorRole: "Cửa hàng trưởng (CHT)",
+          actionLabelVi: "Quản lý duyệt đổi ca",
+          detailVi:
+            "Chuyển trạng thái Chờ quản lý duyệt → Đã duyệt (WAITING_MANAGER → APPROVED). Chuyển phân công ca từ Lê Minh Tuấn sang Phạm Thu Trang (Thu ngân). Ghi chú: Đã duyệt chuyển ca lần 1 từ Lê Minh Tuấn sang Phạm Thu Trang (không có chức năng hoàn tác đổi ca).",
+          tone: "SUCCESS",
+        },
+      ],
+    }),
+    makeSwap({
+      requestId: "SW-REQ-016",
+      requestCode: "SW-2026-016",
+      scenarioCode: "SW-16",
+      shiftInstanceId: "SH-SW-16",
+      sourceAssignmentId: "ASG-SW-16",
+      requesterEmployeeId: "EMP-B01",
+      recipientEmployeeId: "EMP-REPL-01",
+      employeeReason:
+        "Sau khi nhận ca từ Lê Minh Tuấn, Phạm Thu Trang phát sinh việc đột xuất nên tạo yêu cầu đổi ca mới 1 chiều sang Đinh Tuấn Kiệt (FRS §5.3 — không undo, tạo swap mới B -> C).",
+    }),
+    // SW-17: Shift Swap blocked when Payroll Period is LOCKED
+    makeSwap({
+      requestId: "SW-REQ-017",
+      requestCode: "SW-2026-017",
+      scenarioCode: "SW-17",
+      submittedAtDisplay: "19/10/2026 09:00",
+      peerAcceptedAtDisplay: "19/10/2026 09:30",
+      simulatedBusinessClockIso: "2026-10-20T09:00:00+07:00",
+      shiftInstanceId: "SH-SW-17",
+      sourceAssignmentId: "ASG-SW-17",
+      requesterEmployeeId: "EMP-A01",
+      recipientEmployeeId: "EMP-B01",
+      employeeReason: "Yêu cầu đổi ca thuộc Kỳ công T10/2026 đã khóa sổ (kiểm thử chốt chặn PAYROLL_PERIOD_LOCKED).",
     }),
   ];
 
@@ -1615,6 +2039,46 @@ export function createInitialMultiDomainSeed(): MultiDomainInitialStateSeed {
       registrationId: "REG-XDOM-06-PROB",
       shiftInstanceId: "SH-XDOM-06",
       employeeId: "EMP-PROB-01",
+    }),
+    makeSrc({
+      requestId: "SRC-REQ-016",
+      requestCode: "SRC-2026-016",
+      scenarioCode: "SRC-16",
+      registrationId: "REG-SRC-16",
+      shiftInstanceId: "SH-SRC-16",
+      employeeId: "EMP-A01",
+      employeeReason:
+        "Kiểm thử luồng Quản lý từ chối ShiftRegistration từ màn xếp lịch làm tự động đóng SRC sang AUTO_REJECTED mà không hoàn trùng slot (AC-SRC-12).",
+    }),
+    makeSrc({
+      requestId: "SRC-REQ-017",
+      requestCode: "SRC-2026-017",
+      scenarioCode: "SRC-17",
+      registrationId: "REG-SRC-17",
+      shiftInstanceId: "SH-SRC-17",
+      employeeId: "EMP-A01",
+      employeeReason:
+        "Kiểm thử bộ chốt chặn thu hồi yêu cầu của nhân viên: chặn sai chủ sở hữu (CANCEL_WITHDRAW_NOT_OWNER) và chặn đơn đã xử lý (VAL-SRC-WD-01..05).",
+    }),
+    makeSrc({
+      requestId: "SRC-REQ-018",
+      requestCode: "SRC-2026-018",
+      scenarioCode: "SRC-18",
+      registrationId: "REG-SRC-18",
+      shiftInstanceId: "SH-SRC-18",
+      employeeId: "EMP-B01",
+      employeeReason:
+        "Kiểm thử SRC được duyệt trước sẽ chặn chuyển đổi đăng ký thành phân công (AC-SRC-11) & cô lập lỗi thông báo sau commit (AC-SRC-14 / AC-SRC-17).",
+    }),
+    makeSrc({
+      requestId: "SRC-XDOM-09",
+      requestCode: "SRC-2026-XD09",
+      scenarioCode: "XDOM-09",
+      registrationId: "REG-XDOM-09",
+      shiftInstanceId: "SH-XDOM-09",
+      employeeId: "EMP-A01",
+      employeeReason:
+        "Kiểm thử xung đột liên miền: Quản lý duyệt ShiftRegistration thành ShiftAssignment trước làm SRC tự động đóng AUTO_REJECTED (AC-SRC-10).",
     }),
   ];
 
@@ -2358,6 +2822,176 @@ export function createInitialMultiDomainSeed(): MultiDomainInitialStateSeed {
       businessWorkDateIso: "2026-12-07",
       reservedDaysThousandths: 500,
     }),
+
+    // R1.2.3 FRS-driven Leave & Leave Cancellation expansion fixtures
+    // LV-25: Employee EMP-ZEROBAL has 1.0d entitlement already used by LV-SUP-25A -> AvailableBalance = 0.0d;
+    // second shift LV-REQ-025 on same date 15/12/2026 has AdditionalAnnualDebit = 0.0d so it MUST still be allowed & remove roster!
+    makeLeave({
+      requestId: "LV-SUP-25A",
+      requestCode: "LV-2026-025A",
+      status: "APPROVED",
+      version: 2,
+      employeeId: "EMP-ZEROBAL",
+      shiftInstanceId: "SH-LV-25A",
+      assignmentId: "ASG-LV-25A",
+      businessWorkDate: "15/12/2026",
+      businessWorkDateIso: "2026-12-15",
+      leaveMinutes: 480,
+      committedAdditionalDebitThousandths: 1000,
+      decidedByName: "Nguyễn Minh Anh",
+      decidedByRole: "Cửa hàng trưởng (CHT)",
+      decidedAtDisplay: "09/11/2026 12:00",
+    }),
+    makeLeave({
+      requestId: "LV-REQ-025",
+      requestCode: "LV-2026-025B",
+      scenarioCode: "LV-25",
+      employeeId: "EMP-ZEROBAL",
+      shiftInstanceId: "SH-LV-25B",
+      assignmentId: "ASG-LV-25B",
+      businessWorkDate: "15/12/2026",
+      businessWorkDateIso: "2026-12-15",
+      leaveMinutes: 480,
+      reservedDaysThousandths: 0,
+      employeeReason:
+        "Quỹ phép còn lại = 0.0 ngày nhưng trong ngày 15/12 đã trừ đủ trần 1.0 ngày ở ca sáng -> ca chiều AdditionalAnnualDebit = 0.0 vẫn hợp lệ và gỡ phân công (BR-R2-17, BR-R2-20).",
+    }),
+
+    // LV-26: 3 half-day shifts (0.5 + 0.5 + 0.5 = 1.5 raw -> capped 1.0) & approval order independence (BR-R2-18, BR-R2-23)
+    makeLeave({
+      requestId: "LV-REQ-026A",
+      requestCode: "LV-2026-026A",
+      scenarioCode: "LV-26",
+      employeeId: "EMP-A01",
+      shiftInstanceId: "SH-LV-26A",
+      assignmentId: "ASG-LV-26A",
+      businessWorkDate: "16/12/2026",
+      businessWorkDateIso: "2026-12-16",
+      leaveMinutes: 240,
+      reservedDaysThousandths: 500,
+      calculationSnapshot: stdSnap(240, 480, "GS-HALF-4H"),
+      employeeReason: "Ca ngắn 1/3 trong ngày 16/12 (0.5 ngày) — kiểm chứng 3 ca cộng dồn trần 1.0 ngày & bất biến thứ tự duyệt.",
+    }),
+    makeLeave({
+      requestId: "LV-REQ-026B",
+      requestCode: "LV-2026-026B",
+      employeeId: "EMP-A01",
+      shiftInstanceId: "SH-LV-26B",
+      assignmentId: "ASG-LV-26B",
+      businessWorkDate: "16/12/2026",
+      businessWorkDateIso: "2026-12-16",
+      leaveMinutes: 240,
+      reservedDaysThousandths: 500,
+      calculationSnapshot: stdSnap(240, 480, "GS-HALF-4H"),
+      employeeReason: "Ca ngắn 2/3 trong ngày 16/12 (0.5 ngày).",
+    }),
+    makeLeave({
+      requestId: "LV-REQ-026C",
+      requestCode: "LV-2026-026C",
+      employeeId: "EMP-A01",
+      shiftInstanceId: "SH-LV-26C",
+      assignmentId: "ASG-LV-26C",
+      businessWorkDate: "16/12/2026",
+      businessWorkDateIso: "2026-12-16",
+      leaveMinutes: 240,
+      /** Bucket already occupied at 1.0 day by 26A + 26B -> 3rd pending shift holds 0 additional reservation */
+      reservedDaysThousandths: 0,
+      calculationSnapshot: stdSnap(240, 480, "GS-HALF-4H"),
+      employeeReason: "Ca ngắn 3/3 trong ngày 16/12 (0.5 ngày raw -> vượt trần 1.0 ngày nên AdditionalAnnualDebit = 0.0).",
+    }),
+
+    // LV-27: LeavePolicyVersion V2 binding without retroactive recalculation of historical V1 snapshots
+    makeLeave({
+      requestId: "LV-REQ-027",
+      requestCode: "LV-2026-027",
+      scenarioCode: "LV-27",
+      policyVersionId: "LP-R2-2026-V2",
+      employeeId: "EMP-B01",
+      shiftInstanceId: "SH-LV-27",
+      assignmentId: "ASG-LV-27",
+      businessWorkDate: "17/12/2026",
+      businessWorkDateIso: "2026-12-17",
+      leaveMinutes: 480,
+      reservedDaysThousandths: 1000,
+      calculationSnapshot: {
+        policyVersionId: "LP-R2-2026-V2",
+        policyVersionLabel: "Chính sách phép R2.0 (2026-V2 — hiệu lực mới)",
+        globalShiftId: "GS-STD-8H",
+        leaveMinutes: 480,
+        standardLeaveMinutes: 480,
+        rawLeaveDaysThousandths: 1000,
+        shiftConvertedDaysThousandths: 1000,
+        roundingRuleApplied: "EXACT_RATIO",
+        capturedAtDisplay: "10/11/2026 09:00",
+      },
+      employeeReason:
+        "Đơn nghỉ áp dụng phiên bản chính sách mới LP-R2-2026-V2 trong khi các đơn V1 đã chốt giữ nguyên snapshot lịch sử bất biến (BR-R2-04, BR-R2-46..54).",
+    }),
+
+    // LV-28: ShiftConvertedDays > 1.0 (600 min / 480 std = 1.25 days) rejected fail-closed (no silent 1.0 per-shift cap)
+    makeLeave({
+      requestId: "LV-REQ-028",
+      requestCode: "LV-2026-028",
+      scenarioCode: "LV-28",
+      employeeId: "EMP-A01",
+      shiftInstanceId: "SH-LV-28",
+      assignmentId: "ASG-LV-28",
+      businessWorkDate: "18/12/2026",
+      businessWorkDateIso: "2026-12-18",
+      leaveMinutes: 600,
+      reservedDaysThousandths: 0,
+      reservationStatus: "NONE",
+      calculationSnapshot: null,
+      employeeReason:
+        "Ca 600 phút gắn cấu hình standardLeaveMinutes = 480 phút -> tỷ lệ 1.25 ngày > 1.0; hệ thống phải chặn CONVERTED_DAYS_OUT_OF_RANGE, không tự ép trần 1.0 cho từng ca (BR-R2-02, BR-R2-11).",
+    }),
+
+    // LVC-13 (AC-R2-14): Approved Leave A (1.0d) + Pending Leave B (1.0d, currently 0.0d reservation due to daily cap) on 19/12/2026
+    makeLeave({
+      requestId: "LV-TGT-LVC13A",
+      requestCode: "LV-2026-C13A",
+      status: "APPROVED",
+      version: 2,
+      employeeId: "EMP-B01",
+      shiftInstanceId: "SH-LVC-13A",
+      assignmentId: "ASG-LVC-13A",
+      businessWorkDate: "19/12/2026",
+      businessWorkDateIso: "2026-12-19",
+      leaveMinutes: 480,
+      committedAdditionalDebitThousandths: 1000,
+      linkedCancelRequestId: "LVC-REQ-013",
+    }),
+    makeLeave({
+      requestId: "LV-SUP-LVC13B",
+      requestCode: "LV-2026-C13B",
+      status: "PENDING",
+      employeeId: "EMP-B01",
+      shiftInstanceId: "SH-LVC-13B",
+      assignmentId: "ASG-LVC-13B",
+      businessWorkDate: "19/12/2026",
+      businessWorkDateIso: "2026-12-19",
+      leaveMinutes: 480,
+      /** Initially 0 because LV-TGT-LVC13A occupies the 1.0 daily cap; promotes to 1000 when LVC-13 cancels A! */
+      reservedDaysThousandths: 0,
+      employeeReason: "Đơn nghỉ ca chiều vẫn đang PENDING trong cùng ngày 19/12 (kiểm chứng AC-R2-14 tái tính giữ chỗ).",
+    }),
+
+    // LVC-14: Pending Leave cancelled directly without LeaveCancelRequest vs blocked LeaveCancelRequest on non-APPROVED leave
+    makeLeave({
+      requestId: "LV-REQ-LVC14-PEND",
+      requestCode: "LV-2026-C14P",
+      scenarioCode: "LVC-14",
+      status: "PENDING",
+      employeeId: "EMP-A01",
+      shiftInstanceId: "SH-LVC-14",
+      assignmentId: "ASG-LVC-14",
+      businessWorkDate: "20/12/2026",
+      businessWorkDateIso: "2026-12-20",
+      leaveMinutes: 480,
+      reservedDaysThousandths: 1000,
+      employeeReason:
+        "Đơn nghỉ đang PENDING: hủy trực tiếp giải phóng giữ chỗ ngay, không tạo LeaveCancelRequest và không ghi bút toán LEAVE_CANCEL_REVERSE (FR-LV-11, BR-R2-25..26).",
+    }),
   ];
 
   // Leave Cancel Requests: LVC-01..LVC-12
@@ -2565,6 +3199,19 @@ export function createInitialMultiDomainSeed(): MultiDomainInitialStateSeed {
       businessWorkDateIso: "2026-12-14",
       cancelReason: "Xin hủy nghỉ phép trên ca hiện đã xếp cho nhân sự thay thế Đinh Tuấn Kiệt (kiểm chứng không tự khôi phục ca).",
     }),
+    makeLeaveCancel({
+      cancelRequestId: "LVC-REQ-013",
+      cancelRequestCode: "LVC-2026-013",
+      scenarioCode: "LVC-13",
+      targetLeaveRequestId: "LV-TGT-LVC13A",
+      targetLeaveRequestCode: "LV-2026-C13A",
+      employeeId: "EMP-B01",
+      shiftInstanceId: "SH-LVC-13A",
+      businessWorkDate: "19/12/2026",
+      businessWorkDateIso: "2026-12-19",
+      cancelReason:
+        "Hủy đơn nghỉ đã duyệt ca sáng 19/12 trong khi ca chiều cùng ngày vẫn còn đơn nghỉ PENDING 1.0 ngày (AC-R2-14: tái tính ApprovedDebit=0.0, PendingReservation=1.0, DailyOccupied=1.0).",
+    }),
   ];
 
   // Missing Both Annual Leave external bucket contributors for LV-24 & XDOM-07
@@ -2641,6 +3288,10 @@ export function createInitialMultiDomainSeed(): MultiDomainInitialStateSeed {
     if (e.employeeId === "EMP-LOWBAL") {
       // LV-07: Only 0.5 day total entitlement (500)
       return buildBalance(e.employeeId, 500, false);
+    }
+    if (e.employeeId === "EMP-ZEROBAL") {
+      // LV-25: Exactly 1.0 day total entitlement (1000) already consumed by LV-SUP-25A -> AvailableBalance = 0
+      return buildBalance(e.employeeId, 1000, false);
     }
     return buildBalance(e.employeeId, 30_000, false); // 30.0 days so all seeded scenarios across LV/LVC/XDOM have clean headroom
   });
@@ -2730,87 +3381,122 @@ export const OPEN_AUTHORITY_ISSUES_REGISTER: readonly OpenAuthorityRegisterItem[
   {
     issueId: "FRS-DOC-01",
     domain: "SUITE_WIDE",
-    category: "FRS_SOURCE_UNAVAILABLE",
+    category: "FRS_PLAIN_TEXT_PARTIAL_AUTHORITY",
     titleVi:
-      "Tệp nguồn HMK_FRS_Consolidated_All_CR_Update_v1.4.4.2_BA_Review_Candidate_R1.docx và ảnh WA-01..WA-09 không đính kèm trong workspace",
+      "Thẩm quyền FRS v1.4.4.2 được nạp qua FRS Authority Packs dạng văn bản thuần (FAP-00..FAP-04); tệp gốc .docx nhị phân không đính kèm trong runtime",
     detailVi:
-      "Không tìm thấy tệp .docx và tệp ảnh .webp trong cây thư mục dự án tại thời điểm triển khai R1.2.",
+      "FRS_ORIGINAL_BINARY_ACCESS = UNAVAILABLE; FRS_INPUT_METHOD = PLAIN_TEXT_INJECTION; FRS_DERIVED_AUTHORITY_ACCESS = AVAILABLE_PARTIAL; FULL_FRS_DOCUMENT_VERIFICATION = NOT_PERFORMED; FRS_COVERAGE_COMPLETENESS = NOT_YET_ESTABLISHED.",
     safeFallbackInR12Vi:
-      "Áp dụng đúng các quy tắc nghiệp vụ có thẩm quyền được đặc tả trực tiếp trong yêu cầu R1.2 (FRS v1.4.4.2, HH-783 R2.0, DOC-RULE-35/42); không bịa số trang FRS và đánh dấu tường minh các điểm chờ xác nhận.",
+      "Lưu trữ chính tắc FAP-00..FAP-04 tại docs/authority/, gắn nhãn nguồn gốc FRS_DERIVED_AUTHORITY cho các điều khoản đã trích xuất, gắn SOURCE_CLAUSE_PENDING cho điều khoản chưa cấp văn bản, không bịa mã điều khoản và không tuyên bố 100% FRS Coverage.",
+  },
+  {
+    issueId: "OPEN-TECH-01",
+    domain: "LEAVE_REQUEST",
+    category: "BUSINESS_AUTHORITY_PENDING",
+    titleVi:
+      "OPEN-TECH-01 — Nguồn ánh xạ FullShiftLeaveMinutes cho các ca có khấu trừ thời gian nghỉ giữa ca (SOURCE_CLAUSE_PENDING)",
+    detailVi:
+      "HH-783 R2.0 sử dụng FullShiftLeaveMinutes / standardLeaveMinutes cho từng ShiftInstance, nhưng điều khoản nguồn ánh xạ FullShiftLeaveMinutes khi ca có trừ giờ nghỉ ăn/nghỉ giữa ca chưa được cấp nguyên văn (SOURCE_CLAUSE_PENDING).",
+    safeFallbackInR12Vi:
+      "Sử dụng trường leaveMinutes đã ghi nhận rõ ràng trên từng đơn/ca demo mà không tự suy diễn công thức trừ nghỉ giữa ca; giữ trạng thái OPEN-TECH-01 (SOURCE_CLAUSE_PENDING).",
   },
   {
     issueId: "OPEN-BA-01",
     domain: "ATTENDANCE",
     category: "BUSINESS_AUTHORITY_PENDING",
-    titleVi: "OPEN-BA-01 (C04) — Chốt ma trận chính sách chi tiết cho một số biến thể Ticket chấm công",
+    titleVi:
+      "OPEN-BA-01 (Conflict C04) — Ma trận chính sách chi tiết cho một số biến thể Ticket chấm công (SOURCE_CLAUSE_PENDING)",
     detailVi:
-      "Bảo toàn nguyên trạng từ R1.1.1.12; chưa có quyết định BA bổ sung trong phạm vi R1.2.",
-    safeFallbackInR12Vi: "Giữ nguyên hành vi và nhãn provenance trung thực của R1.1.1.12.",
+      "Bảo toàn nguyên trạng từ R1.1.1.12; điều khoản mở rộng ngoài phạm vi baseline SC-01..SC-30 giữ trạng thái SOURCE_CLAUSE_PENDING.",
+    safeFallbackInR12Vi:
+      "Giữ nguyên hành vi và nhãn provenance trung thực của baseline R1.1.1.12 đã nghiệm thu.",
   },
   {
     issueId: "OPEN-BA-02",
-    domain: "ATTENDANCE",
+    domain: "LEAVE_REQUEST",
     category: "BUSINESS_AUTHORITY_PENDING",
-    titleVi: "OPEN-BA-02 (C05) — Chốt quy tắc mở rộng ngoài phạm vi Option E / E2.2",
-    detailVi: "Bảo toàn từ R1.1.1.12; không tự ý mở rộng hoặc thay đổi Option E / E2.2.",
-    safeFallbackInR12Vi: "Giữ nguyên 100% kiểm thử hồi quy SC-01..SC-30.",
+    titleVi:
+      "OPEN-BA-02 (Conflict C05) — Cách biểu diễn trạng thái OFF trên bảng lịch ca so với Roster Cleanup (REMOVED_BY_LEAVE — SOURCE_CLAUSE_PENDING)",
+    detailVi:
+      "Khi đơn nghỉ phép được duyệt, ShiftAssignment của nhân viên trên ca đó chuyển sang REMOVED_BY_LEAVE để giải phóng ca cho điều phối; quy ước hiển thị nhãn OFF trên giao diện bảng lịch tổng thể đang ở trạng thái SOURCE_CLAUSE_PENDING.",
+    safeFallbackInR12Vi:
+      "Thực thi nghiêm Roster Cleanup (ShiftAssignment -> REMOVED_BY_LEAVE, giữ nguyên ShiftInstance PUBLISHED) mà không tự bịa bản ghi lịch OFF riêng.",
   },
   {
     issueId: "OPEN-BA-04",
     domain: "ATTENDANCE",
     category: "BUSINESS_AUTHORITY_PENDING",
-    titleVi: "OPEN-BA-04 (C11) — Ngưỡng chính sách chuyên biệt cho biến thể chấm công",
-    detailVi: "Bảo toàn từ R1.1.1.12 trong danh mục theo dõi mở.",
-    safeFallbackInR12Vi: "Không suy diễn quy tắc mới khi chưa có phê duyệt Human BA.",
+    titleVi:
+      "OPEN-BA-04 (Conflict C11) — Yêu cầu bằng chứng khi Ticket Thiếu chấm cả hai (Missing Both) được xử lý chuyển sang Phép năm (SOURCE_CLAUSE_PENDING)",
+    detailVi:
+      "Quy tắc yêu cầu/miễn bằng chứng riêng cho luồng Missing Both chuyển phép năm giữa Attendance và Leave đang chờ điều khoản gốc chính thức (SOURCE_CLAUSE_PENDING).",
+    safeFallbackInR12Vi:
+      "Giữ nguyên chốt chặn Evidence Gate hiện hành trên SC-08/SC-09 và hiển thị chỉ đọc bản ghi liên kết WA-06 tại LV-23 mà không tự suy diễn ngoại lệ mới.",
   },
   {
     issueId: "OPEN-BA-05",
     domain: "LEAVE_REQUEST",
-    category: "BUSINESS_AUTHORITY_PENDING",
-    titleVi: "OPEN-BA-05 — Quy tắc kết hợp Missing Both chuyển phép năm & Đơn nghỉ phép năm trong cùng ngày công ở runtime thực",
+    category: "CONTRACT_PENDING",
+    titleVi:
+      "OPEN-BA-05 — Cầu nối đồng bộ runtime giữa Missing Both chuyển phép năm & AnnualDailyBucket ở backend thực (CONTRACT_PENDING)",
     detailVi:
-      "HH-783 R2.0 quy định dùng chung trần AnnualDailyBucket <= 1.0 ngày, nhưng hợp đồng đồng bộ liên module giữa Attendance Engine và Leave Engine ở backend thực đang chờ chốt API.",
+      "HH-783 R2.0 quy định dùng chung trần AnnualDailyBucket <= 1.0 ngày, nhưng hợp đồng API đồng bộ liên module giữa Attendance Engine và Leave Engine ở backend vật lý đang chờ chốt.",
     safeFallbackInR12Vi:
-      "Mô phỏng minh bạch nguồn MISSING_BOTH_ANNUAL_LEAVE trong AnnualDailyBucket cho LV-24 & XDOM-07 và gắn nhãn CONTRACT_PENDING cho cầu nối runtime thực.",
+      "Mô phỏng minh bạch nguồn MISSING_BOTH_ANNUAL_LEAVE trong AnnualDailyBucket cho LV-24 & XDOM-07 và gắn nhãn CONTRACT_PENDING cho cầu nối backend thực.",
   },
   {
     issueId: "OPEN-BA-06",
     domain: "LEAVE_CANCEL_REQUEST",
     category: "BUSINESS_AUTHORITY_PENDING",
-    titleVi: "OPEN-BA-06 — Ma trận phân quyền vai trò HR / Admin khi duyệt Đơn hủy nghỉ phép ngày quá khứ (LVC-09 / LVC-10)",
+    titleVi:
+      "OPEN-BA-06 — Chính sách Hủy nghỉ phép cho ngày nghỉ đã qua: Phân tách Kỳ công khóa sổ, Phân quyền CHT vs HR/Admin & Cấu hình chính sách mở (SOURCE_CLAUSE_PENDING)",
     detailVi:
-      "FR-LV-11 chặn Quản lý vận hành (CHT/SUP/OM) duyệt hủy phép ngày quá khứ và chỉ cho phép HR/Admin khi kỳ công mở, nhưng mã quyền backend chính thức đang chờ xác nhận.",
+      "Tách bạch 4 thành phần: (1) Phân loại ngày nghỉ đã qua (isPastLeaveDate); (2) Chốt chặn Kỳ công LOCKED chặn mọi vai trò (LVC-08: 422 PAYROLL_PERIOD_LOCKED); (3) Chặn Quản lý vận hành CHT/SUP/OM và yêu cầu quyền HR/Admin khi kỳ công còn OPEN (LVC-09: 403 PAST_LEAVE_CANCEL_REQUIRES_HR_ADMIN vs LVC-10: HR/Admin); (4) Tham số cấu hình chính sách chi tiết ở backend thực đang ở trạng thái SOURCE_CLAUSE_PENDING (tuyệt đối không tự bịa tham số Grace Window).",
     safeFallbackInR12Vi:
-      "Chặn 100% CHT/SUP/OM trên LVC-09; cung cấp persona QA HR/Admin tách biệt cho LVC-10 kèm chú thích BUSINESS_AUTHORITY_PENDING.",
+      "Chặn 100% mọi vai trò khi Kỳ công LOCKED (LVC-08), chặn 100% CHT/SUP/OM trên ngày nghỉ đã qua (LVC-09), và tách riêng persona HR/Admin cho LVC-10 kèm nhãn BUSINESS_AUTHORITY_PENDING / SOURCE_CLAUSE_PENDING.",
   },
   {
     issueId: "OPEN-BA-08",
     domain: "LEAVE_REQUEST",
     category: "BUSINESS_AUTHORITY_PENDING",
-    titleVi: "OPEN-BA-08 — Cách quy đổi ngày công tính lương của Nghỉ không lương (UNPAID)",
+    titleVi:
+      "OPEN-BA-08 — Công thức quy đổi Nghỉ không lương (UNPAID) sang chỉ tiêu tính lương Payroll (SOURCE_CLAUSE_PENDING)",
     detailVi:
-      "Chưa có công thức quy đổi ngày lương chính thức cho UNPAID trong phạm vi Mobile Approval.",
+      "Phạm vi Mobile Approval R2.0 không trừ phép năm cho UNPAID; công thức quy đổi ngày/giờ nghỉ không lương sang kỳ tính lương Payroll chưa được cấp điều khoản nguồn (SOURCE_CLAUSE_PENDING).",
     safeFallbackInR12Vi:
-      "Chỉ thống kê trung thực Số phút nghỉ không lương / Số ca / Số ngày phát sinh; không bịa số ngày quy đổi trừ lương.",
+      "Chỉ thống kê trung thực Số phút nghỉ không lương / Số ca / Số ngày phát sinh (LV-05, LV-12, LV-17, LVC-05); tuyệt đối không bịa số ngày quy đổi trừ lương và không có cơ chế tự động chuyển sang UNPAID khi thiếu phép năm.",
   },
   {
     issueId: "OPEN-SW-15",
     domain: "SHIFT_SWAP",
     category: "CONTRACT_PENDING",
-    titleVi: "TWO_WAY_SWAP_CONTRACT_PENDING — Hợp đồng hoán đổi ca hai chiều (A <-> B)",
+    titleVi:
+      "OPEN-SW-15 — Hợp đồng hoán đổi ca hai chiều đối xứng (TWO_WAY_SWAP — CONTRACT_PENDING)",
     detailVi:
-      "FRS §5.3 & WA-01/02 xác nhận chuyển nhượng 1 chiều A -> B; chưa có schema backend chính thức cho hoán đổi 2 ca đối xứng.",
+      "FRS §5.3 & WA-01/02 xác nhận chuyển nhượng 1 chiều A -> B; hợp đồng API & giao dịch hoán đổi nguyên tử 2 ca đối xứng (TWO_WAY_EXCHANGE) đang ở trạng thái CONTRACT_PENDING.",
     safeFallbackInR12Vi:
-      "Hiển thị trạng thái Chưa xác định hợp đồng (TWO_WAY_SWAP_CONTRACT_PENDING) tại SW-15 và khóa nút Duyệt.",
+      "Chặn an toàn fail-closed với mã 422 TWO_WAY_SWAP_CONTRACT_PENDING tại SW-15 (0 biến đổi lịch ca) và phân loại trung thực CONTRACT_PENDING_GUARD_PASS.",
   },
   {
-    issueId: "OPEN-TECH-01",
+    issueId: "OPEN-TECH-02",
     domain: "SUITE_WIDE",
     category: "CONTRACT_PENDING",
-    titleVi: "OPEN-TECH-01 — Kết nối Backend Production API & Lưu trữ bền vững qua tải lại trình duyệt",
+    titleVi:
+      "OPEN-TECH-02 — Hợp đồng mã HTTP / mã lỗi API vật lý & kênh thông báo bất đồng bộ ở Backend Production (DEMO_ADAPTER_CONTRACT / CONTRACT_PENDING)",
     detailVi:
-      "R1.2 sử dụng Local In-Memory Demo Adapters cho cả 4 miền phê duyệt để phục vụ kiểm thử chức năng & BA Review.",
+      "Ứng dụng sử dụng Local In-Memory Demo Adapters để kiểm chứng 116 kịch bản; các mã lỗi kỹ thuật mô phỏng giao dịch/thông báo (ví dụ 409 ATOMIC_PERSISTENCE_ROLLBACK, postCommitNotificationStatus = FAILED_LOGGED tại SRC-18, và mã 422 vs 423 PAYROLL_PERIOD_LOCKED giữa Đổi ca SW-17 và Chấm công SC-25) thuộc DEMO_ADAPTER_CONTRACT trong khi mã HTTP/enum vật lý của backend đang ở trạng thái SOURCE_CLAUSE_PENDING / CONTRACT_PENDING.",
     safeFallbackInR12Vi:
-      "Tách biệt rõ bằng chứng ADAPTER_INTEGRATION / REACT_SSR với PRODUCTION_BACKEND_RUNTIME = CONTRACT_PENDING và BROWSER_E2E = NOT_RUN.",
+      "Gắn nhãn DEMO_ADAPTER_CONTRACT minh bạch trên tài liệu FAP & QC Governance; tách biệt rõ ADAPTER_INTEGRATION / MOUNTED_COMPONENT với BROWSER_E2E = NOT_RUN và PRODUCTION_READINESS = NOT_GRANTED.",
+  },
+  {
+    issueId: "OPEN-BA-09",
+    domain: "SHIFT_SWAP",
+    category: "BUSINESS_AUTHORITY_PENDING",
+    titleVi:
+      "OPEN-BA-09 — Quy tắc vòng đời Đổi ca: Nhân viên rút đơn (CANCELLED), Tự động hết hạn sau mốc khóa (EXPIRED) và quyền Từ chối trên đơn không đủ điều kiện / SW-15 (SOURCE_CLAUSE_PENDING / BUSINESS_AUTHORITY_PENDING)",
+    detailVi:
+      "Các trạng thái CANCELLED và EXPIRED đã có trong danh mục hiển thị/bộ lọc Đổi ca nhưng chưa có điều khoản gốc chốt quy tắc chuyển đổi tự động khi quá mốc khóa (SW-12 hiện giữ WAITING_MANAGER, khóa Duyệt 422 TIME_FENCE và cho phép Quản lý Từ chối đóng đơn) hoặc quy tắc nhân viên tự rút đơn trước khi Quản lý duyệt. Ngoài ra, trên SW-07..SW-12 và SW-15 (TWO_WAY_SWAP_CONTRACT_PENDING), nút Từ chối hiện vẫn khả dụng để đóng đơn — cần Human BA quyết định trong R1.3.x.",
+    safeFallbackInR12Vi:
+      "Giữ nguyên hành vi chốt chặn an toàn hiện hành (khóa tuyệt đối Duyệt với mã 422 SWAP_INELIGIBLE / 422 TWO_WAY_SWAP_CONTRACT_PENDING, 0 chuyển ca trái phép) và không tự thay đổi quy tắc nghiệp vụ trước khi Human BA review từng kịch bản SW-01..SW-17.",
   },
 ];

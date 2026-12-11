@@ -17,11 +17,12 @@ import { LocalDemoShiftSwapApprovalAdapter } from "../src/services/shiftSwapAppr
 import { LocalDemoSrcApprovalAdapter } from "../src/services/shiftRegistrationCancellationAdapter";
 import { LocalDemoLeaveApprovalAdapter } from "../src/services/leaveApprovalAdapter";
 import {
-  buildCanonical104ScenarioManifests,
+  buildCanonicalScenarioManifests,
   executeIsolatedQcScenarioVerification,
 } from "../src/services/multiDomainQcControllerService";
 import ManagerWorkspaceHub from "../src/screens/manager/ManagerWorkspaceHub";
 import { ManagerQcControllerScreen } from "../src/screens/manager/ManagerQcControllerScreen";
+import { QcGovernanceScreen } from "../src/screens/manager/qc/QcGovernanceScreen";
 
 let passed = 0;
 let failed = 0;
@@ -48,25 +49,30 @@ const cht = MANAGER_DEMO_PERSONAS.find((p) => p.id === "mgr-cht-nt")!;
 const tkOnly = MANAGER_DEMO_PERSONAS.find((p) => p.id === "mgr-ticket-only")!;
 const empOnly = MANAGER_DEMO_PERSONAS.find((p) => p.id === "emp-only")!;
 
-console.log("=== R1.2 CROSS-DOMAIN & MULTI-DOMAIN QC CONTROLLER SUITE (XDOM-01..08 & 104 SCENARIOS) ===");
+console.log("=== R1.2.3 CROSS-DOMAIN & DEDICATED QC CONTROLLER SUITE (XDOM-01..09 & 116 SCENARIOS) ===");
 
-test("XDOM-QA-01", "104-Scenario Manifest Completeness: 30 SC + 15 SW + 15 SRC + 24 LV + 12 LVC + 8 XDOM = 104 canonical scenarios with honest BA review status", () => {
+test("XDOM-QA-01", "116-Scenario Manifest Completeness: 30 SC + 17 SW + 18 SRC + 28 LV + 14 LVC + 9 XDOM = 116 canonical scenarios (104 baseline + 12 new FRS) with honest BA review status", () => {
   const store = new MultiDomainOperationalStore();
-  const manifests = buildCanonical104ScenarioManifests(store);
+  const manifests = buildCanonicalScenarioManifests(store);
 
-  assert(manifests.length === 104, `Expected 104 canonical scenarios, got ${manifests.length}`);
+  assert(manifests.length === 116, `Expected 116 canonical scenarios, got ${manifests.length}`);
+  assert(
+    manifests.filter((m) => m.isBaselineR12Scenario).length === 104 &&
+      manifests.filter((m) => !m.isBaselineR12Scenario).length === 12,
+    "Expected 104 preserved baseline R1.2 scenarios and 12 new R1.2.3 FRS scenarios"
+  );
 
   const countByDomain = (domain: string) => manifests.filter((m) => m.domain === domain).length;
   assert(countByDomain("ATTENDANCE") === 30, "ATTENDANCE must have 30 scenarios");
-  assert(countByDomain("SHIFT_SWAP") === 15, "SHIFT_SWAP must have 15 scenarios");
-  assert(countByDomain("SHIFT_REGISTRATION_CANCELLATION") === 15, "SRC must have 15 scenarios");
-  assert(countByDomain("LEAVE_REQUEST") === 24, "LEAVE_REQUEST must have 24 scenarios");
-  assert(countByDomain("LEAVE_CANCEL_REQUEST") === 12, "LEAVE_CANCEL_REQUEST must have 12 scenarios");
-  assert(countByDomain("CROSS_DOMAIN") === 8, "CROSS_DOMAIN must have 8 scenarios");
+  assert(countByDomain("SHIFT_SWAP") === 17, "SHIFT_SWAP must have 17 scenarios");
+  assert(countByDomain("SHIFT_REGISTRATION_CANCELLATION") === 18, "SRC must have 18 scenarios");
+  assert(countByDomain("LEAVE_REQUEST") === 28, "LEAVE_REQUEST must have 28 scenarios");
+  assert(countByDomain("LEAVE_CANCEL_REQUEST") === 14, "LEAVE_CANCEL_REQUEST must have 14 scenarios");
+  assert(countByDomain("CROSS_DOMAIN") === 9, "CROSS_DOMAIN must have 9 scenarios");
 
-  const r12New = manifests.filter((m) => m.domain !== "ATTENDANCE");
-  assert(r12New.length === 74, "Expected 74 new R1.2 scenarios");
-  for (const m of r12New) {
+  const nonAtt = manifests.filter((m) => m.domain !== "ATTENDANCE");
+  assert(nonAtt.length === 86, "Expected 86 non-Attendance scenarios");
+  for (const m of nonAtt) {
     assert(
       m.humanBaReviewStatus === "NOT_REVIEWED",
       `${m.scenarioId} must carry humanBaReviewStatus=NOT_REVIEWED, got ${m.humanBaReviewStatus}`
@@ -74,8 +80,8 @@ test("XDOM-QA-01", "104-Scenario Manifest Completeness: 30 SC + 15 SW + 15 SRC +
   }
 });
 
-test("XDOM-QA-02", "XDOM-01..XDOM-08 Cross-Domain Chains: Leave->Swap Invalidation, Swap->Leave Ownership Block, Leave->Replacement->Cancel Non-Resuscitation, SRC->Publish Auto-Close, Official+Probation Slot Isolation, Missing-Both+R2 Cap, & Domain Permission Isolation", () => {
-  for (let i = 1; i <= 8; i++) {
+test("XDOM-QA-02", "XDOM-01..XDOM-09 Cross-Domain Chains: Leave->Swap Invalidation, Swap->Leave Ownership Block, Leave->Replacement->Cancel Non-Resuscitation, SRC->Publish/Approve/Reject Auto-Close, Missing-Both+R2 Cap, & 4-Domain Permission Isolation", () => {
+  for (let i = 1; i <= 9; i++) {
     const code = `XDOM-0${i}`;
     const res = executeIsolatedQcScenarioVerification(code);
     assert(res.passed, `${code} failed verification: ${res.summaryVi}`);
@@ -170,10 +176,10 @@ test("XDOM-QA-03", "XDOM-08 Functional Domain Permission Isolation: Attendance-o
   assert(lvcRes.ok === false && lvcRes.httpStatus === 403, "Ticket-only Manager must get 403 on Leave Cancel");
 });
 
-test("XDOM-QA-04", "Full 104-Scenario Automated Verification Batch: All 104 canonical scenarios execute cleanly with 0 failures", () => {
+test("XDOM-QA-04", "Full 116-Scenario Automated Verification Batch: All 116 canonical scenarios execute cleanly with 0 failures and SW-15 classified as CONTRACT_PENDING_GUARD_PASS", () => {
   managerTicketApprovalAdapter.resetDemoData();
   const store = new MultiDomainOperationalStore();
-  const manifests = buildCanonical104ScenarioManifests(store);
+  const manifests = buildCanonicalScenarioManifests(store);
 
   const failures: string[] = [];
   for (const m of manifests) {
@@ -181,8 +187,14 @@ test("XDOM-QA-04", "Full 104-Scenario Automated Verification Batch: All 104 cano
     if (!r.passed) {
       failures.push(`${m.scenarioId}: ${r.summaryVi}`);
     }
+    if (m.scenarioId === "SW-15") {
+      assert(
+        r.resultClassification === "CONTRACT_PENDING_GUARD_PASS",
+        `SW-15 must classify strictly as CONTRACT_PENDING_GUARD_PASS, got ${r.resultClassification}`
+      );
+    }
   }
-  assert(failures.length === 0, `104-scenario batch had failures:\n${failures.join("\n")}`);
+  assert(failures.length === 0, `116-scenario batch had failures:\n${failures.join("\n")}`);
 });
 
 test("XDOM-QA-05", "Domain Reset & Scenario Reset Isolation: Resetting Shift Swap / SRC / Leave / Cross-Domain NEVER resets Attendance SC-01..SC-30 state, and Before/After Diff reflects mutations accurately", () => {
@@ -274,12 +286,27 @@ test("XDOM-QA-06", "React SSR: ManagerWorkspaceHub & ManagerQcControllerScreen r
       )
     )
   );
+  const govHtml = renderToStaticMarkup(
+    React.createElement(
+      MemoryRouter,
+      { initialEntries: ["/manager/qc/governance"] },
+      React.createElement(
+        ManagerApprovalProvider,
+        null,
+        React.createElement(
+          MultiDomainApprovalProvider,
+          null,
+          React.createElement(QcGovernanceScreen)
+        )
+      )
+    )
+  );
   assert(
-    qcHtml.includes("Bộ điều khiển Kiểm thử Đa miền (QC)") &&
-      qcHtml.includes("104 kịch bản") &&
-      qcHtml.includes("NOT_GRANTED") &&
-      qcHtml.includes("SW-01"),
-    "ManagerQcControllerScreen SSR must render 104-scenario header, NOT_GRANTED status, and default Shift Swap catalog"
+    qcHtml.includes("Trung tâm Kiểm thử Nghiệp vụ") &&
+      qcHtml.includes("116 kịch bản") &&
+      qcHtml.includes("QC Duyệt Đổi ca") &&
+      govHtml.includes("INDEPENDENT_BA_ACCEPTANCE = NOT_GRANTED"),
+    "QC Hub & Governance SSR must render dynamic 116-scenario summary, dedicated domain cards, and honest NOT_GRANTED status"
   );
 });
 

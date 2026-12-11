@@ -32,6 +32,9 @@ import { LeaveApprovalListScreen } from './screens/manager/LeaveApprovalListScre
 import { LeaveRequestDetailScreen } from './screens/manager/LeaveRequestDetailScreen';
 import { LeaveCancelDetailScreen } from './screens/manager/LeaveCancelDetailScreen';
 import { ManagerQcControllerScreen } from './screens/manager/ManagerQcControllerScreen';
+import { QcDomainControllerScreen } from './screens/manager/qc/QcDomainControllerScreen';
+import { QcAttendanceControllerScreen } from './screens/manager/qc/QcAttendanceControllerScreen';
+import { QcGovernanceScreen } from './screens/manager/qc/QcGovernanceScreen';
 import { ManagerPersonalWorkspaceScreen } from './screens/manager/ManagerPersonalWorkspaceScreen';
 import { APP_BUILD_ID } from './buildInfo';
 
@@ -83,6 +86,13 @@ export default function App() {
                   <Route path="approvals/leave-cancellations/:cancelRequestId" element={<LeaveCancelDetailScreen />} />
                   <Route path="profile" element={<ManagerPersonalWorkspaceScreen />} />
                   <Route path="qc" element={<ManagerQcControllerScreen />} />
+                  <Route path="qc/attendance" element={<QcAttendanceControllerScreen />} />
+                  <Route path="qc/shift-swaps" element={<QcDomainControllerScreen domain="SHIFT_SWAP" />} />
+                  <Route path="qc/shift-cancellations" element={<QcDomainControllerScreen domain="SHIFT_REGISTRATION_CANCELLATION" />} />
+                  <Route path="qc/leaves" element={<QcDomainControllerScreen domain="LEAVE_REQUEST" />} />
+                  <Route path="qc/leave-cancellations" element={<QcDomainControllerScreen domain="LEAVE_CANCEL_REQUEST" />} />
+                  <Route path="qc/cross-domain" element={<QcDomainControllerScreen domain="CROSS_DOMAIN" />} />
+                  <Route path="qc/governance" element={<QcGovernanceScreen />} />
                 </Route>
 
                 <Route path="*" element={<Navigate to="/" replace />} />

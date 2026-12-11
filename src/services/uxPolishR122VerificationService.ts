@@ -74,20 +74,23 @@ export function runR122EngineAndAdapterChecks(): R122EngineCheckResult[] {
   run(
     "R122-ENG-BUILD",
     "PURE_ENGINE_UNIT",
-    "Định danh phiên bản R1.2.2 (10/12/2026 16:45) và giữ nguyên 104 kịch bản chuẩn",
+    "Định danh phiên bản R1.3.0 (10/12/2026 23:55), bảo toàn 104 kịch bản gốc và 12 kịch bản FRS mới (116 kịch bản)",
     () => {
       assert(
-        APP_BUILD_NOTE === "HMK Mobile — Manager Approval Suite R1.2.2" &&
-          APP_BUILD_ID === "10/12/2026 16:45",
+        APP_BUILD_NOTE === "HMK Mobile — Manager Approval Suite R1.3.0" &&
+          APP_BUILD_ID === "10/12/2026 23:55",
         `Sai lệch APP_BUILD_NOTE/APP_BUILD_ID: ${APP_BUILD_NOTE} / ${APP_BUILD_ID}`
       );
       const store = new MultiDomainOperationalStore();
       const manifests = buildCanonical104ScenarioManifests(store);
+      const baselineCount = manifests.filter(
+        (m) => m.isBaselineR12Scenario
+      ).length;
       assert(
-        manifests.length === 104,
-        `Danh mục chuẩn phải giữ đúng 104 kịch bản, thực tế: ${manifests.length}`
+        manifests.length === 116 && baselineCount === 104,
+        `Danh mục chuẩn phải bảo toàn 104 kịch bản gốc trong tổng 116 kịch bản, thực tế: total=${manifests.length}, baseline=${baselineCount}`
       );
-      return "APP_BUILD_NOTE, APP_BUILD_ID và 104 kịch bản chuẩn khớp tuyệt đối.";
+      return "APP_BUILD_NOTE, APP_BUILD_ID, 104 kịch bản gốc và 12 kịch bản FRS mới khớp tuyệt đối.";
     }
   );
 

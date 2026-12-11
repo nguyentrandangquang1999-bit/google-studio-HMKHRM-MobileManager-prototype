@@ -51,10 +51,14 @@ import { ShiftCancellationDetailScreen } from "../src/screens/manager/ShiftCance
 import { LeaveApprovalListScreen } from "../src/screens/manager/LeaveApprovalListScreen";
 import { LeaveRequestDetailScreen } from "../src/screens/manager/LeaveRequestDetailScreen";
 import { LeaveCancelDetailScreen } from "../src/screens/manager/LeaveCancelDetailScreen";
+import { ManagerQcControllerScreen } from "../src/screens/manager/ManagerQcControllerScreen";
+import { QcDomainControllerScreen } from "../src/screens/manager/qc/QcDomainControllerScreen";
+import { QcAttendanceControllerScreen } from "../src/screens/manager/qc/QcAttendanceControllerScreen";
+import { QcGovernanceScreen } from "../src/screens/manager/qc/QcGovernanceScreen";
 import { buildEffectiveScopeTree } from "../src/lib/managerFilterUtils";
 import { MANDATORY_NO_AUTO_RESTORE_COPY_VI } from "../src/services/leaveApprovalAdapter";
 import { MultiDomainOperationalStore } from "../src/services/multiDomainApprovalStore";
-import { buildCanonical104ScenarioManifests } from "../src/services/multiDomainQcControllerService";
+import { buildCanonicalScenarioManifests } from "../src/services/multiDomainQcControllerService";
 import { runSupplementalR121InAppVerification } from "../src/services/uxRegressionVerificationService";
 import { runR122EngineAndAdapterChecks } from "../src/services/uxPolishR122VerificationService";
 import type { DataScopeContext } from "../src/types/managerTicketApproval";
@@ -328,6 +332,30 @@ function buildFullManagerAppTree(initialUrl: string): React.ReactElement {
               React.createElement(Route, {
                 path: "approvals/leave-cancellations/:cancelRequestId",
                 element: React.createElement(LeaveCancelDetailScreen),
+              }),
+              React.createElement(Route, {
+                path: "qc",
+                element: React.createElement(ManagerQcControllerScreen),
+              }),
+              React.createElement(Route, {
+                path: "qc/attendance",
+                element: React.createElement(QcAttendanceControllerScreen),
+              }),
+              React.createElement(Route, {
+                path: "qc/shift-swaps",
+                element: React.createElement(QcDomainControllerScreen, {
+                  domain: "SHIFT_SWAP",
+                }),
+              }),
+              React.createElement(Route, {
+                path: "qc/leaves",
+                element: React.createElement(QcDomainControllerScreen, {
+                  domain: "LEAVE_REQUEST",
+                }),
+              }),
+              React.createElement(Route, {
+                path: "qc/governance",
+                element: React.createElement(QcGovernanceScreen),
               })
             )
           )
@@ -362,9 +390,9 @@ for (const chk of engineChecks) {
   assert(chk.passed, `${chk.id} failed: ${chk.detailVi}`);
 }
 assert(
-  APP_BUILD_NOTE === "HMK Mobile — Manager Approval Suite R1.2.2" &&
-    APP_BUILD_ID === "10/12/2026 16:45",
-  "R1.2.2 build identity mismatch"
+  APP_BUILD_NOTE === "HMK Mobile — Manager Approval Suite R1.3.0" &&
+    APP_BUILD_ID === "10/12/2026 23:55",
+  "R1.3.0 build identity mismatch"
 );
 
 // ============================================================================
@@ -1841,7 +1869,7 @@ verify(
     );
 
     assert(
-      sw01.includes("Chuyển giao ca · Nhường ca dự kiến") &&
+      sw01.includes("Chuyển giao dự kiến") &&
         sw01.includes("Đã xác nhận nhận ca"),
       "SW-01 must render directional transfer connector and confirmed peer state"
     );
@@ -1876,29 +1904,26 @@ verify(
 verify(
   "UXP-29",
   "MOUNTED_COMPONENT",
-  "Mobile Narrow-Width (320px/360px/390px/430px) & Flat Hierarchy Check: Zero multi-column card grids, zero nested 4-sided bordered card boxes beyond 1 level across Personal & 4 Detail screens",
+  "JSDOM Multi-Width DOM Mount (320px/360px/390px/430px) & Single-Level Card Hierarchy Check (QC-08 Fixed): Mounts Personal, 4 Detail & Dedicated QC screens at every width with zero nested 4-sided bordered cards (BROWSER_E2E=NOT_RUN)",
   () => {
-    for (const widthPx of [320, 360, 390, 430]) {
-      Object.defineProperty(dom.window, "innerWidth", {
-        value: widthPx,
-        configurable: true,
-      });
-      dom.window.dispatchEvent(new dom.window.Event("resize"));
-    }
-
     const routesToInspect = [
       "/manager/profile",
       "/manager/approvals/shift-swaps/SW-REQ-001",
       "/manager/approvals/shift-cancellations/SRC-REQ-001",
       "/manager/approvals/leaves/LV-REQ-001",
       "/manager/approvals/leave-cancellations/LVC-REQ-001",
+      "/manager/qc",
+      "/manager/qc/shift-swaps",
+      "/manager/qc/leaves",
+      "/manager/qc/governance",
     ];
 
     const hasFourSidedCardBorder = (el: Element): boolean => {
       if (
         el.tagName === "BUTTON" ||
         el.tagName === "INPUT" ||
-        el.tagName === "TEXTAREA"
+        el.tagName === "TEXTAREA" ||
+        el.tagName === "SELECT"
       ) {
         return false;
       }
@@ -1909,22 +1934,36 @@ verify(
       );
     };
 
-    for (const route of routesToInspect) {
-      const h = mountElement(buildFullManagerAppTree(route));
-      try {
-        const mainSections = Array.from(h.container.querySelectorAll("section"));
-        for (const sec of mainSections) {
-          if (!hasFourSidedCardBorder(sec)) continue;
-          const nestedCards = Array.from(
-            sec.querySelectorAll("div, section")
-          ).filter((child) => hasFourSidedCardBorder(child));
+    for (const widthPx of [320, 360, 390, 430]) {
+      Object.defineProperty(dom.window, "innerWidth", {
+        value: widthPx,
+        configurable: true,
+      });
+      dom.window.dispatchEvent(new dom.window.Event("resize"));
+
+      for (const route of routesToInspect) {
+        const h = mountElement(buildFullManagerAppTree(route));
+        try {
           assert(
-            nestedCards.length === 0,
-            `Route ${route} contains nested card-inside-card box (>1 bordered card level): ${nestedCards[0]?.getAttribute("class")}`
+            dom.window.innerWidth === widthPx,
+            `Expected innerWidth=${widthPx} while inspecting ${route}, got ${dom.window.innerWidth}`
           );
+          const mainSections = Array.from(
+            h.container.querySelectorAll("section")
+          );
+          for (const sec of mainSections) {
+            if (!hasFourSidedCardBorder(sec)) continue;
+            const nestedCards = Array.from(
+              sec.querySelectorAll("div, section")
+            ).filter((child) => hasFourSidedCardBorder(child));
+            assert(
+              nestedCards.length === 0,
+              `Route ${route} at ${widthPx}px contains nested card-inside-card box (>1 bordered card level): ${nestedCards[0]?.getAttribute("class")}`
+            );
+          }
+        } finally {
+          h.cleanup();
         }
-      } finally {
-        h.cleanup();
       }
     }
   }
@@ -1933,13 +1972,16 @@ verify(
 verify(
   "UXP-30",
   "ADAPTER_INTEGRATION",
-  "Full 104 Canonical Scenario & Negative Business Rule Regression Preservation: 104 scenarios intact, all R1.2.1 NEG-A..NEG-M pass, and Attendance SC-01..SC-30 screens untouched",
+  "Full 104 Baseline + 12 New FRS Canonical Scenarios & Negative Business Rule Regression Preservation: 116 total scenarios intact, all R1.2.1 NEG-A..NEG-M pass, and Attendance SC-01..SC-30 screens untouched",
   () => {
     const store = new MultiDomainOperationalStore();
-    const manifests = buildCanonical104ScenarioManifests(store);
+    const manifests = buildCanonicalScenarioManifests(store);
+    const baselineCount = manifests.filter(
+      (m) => m.isBaselineR12Scenario
+    ).length;
     assert(
-      manifests.length === 104,
-      `Canonical QC manifest count must remain strictly 104, got ${manifests.length}`
+      manifests.length === 116 && baselineCount === 104,
+      `Canonical QC manifest count must preserve 104 baseline within 116 total, got total=${manifests.length}, baseline=${baselineCount}`
     );
 
     const r121Report = runSupplementalR121InAppVerification();

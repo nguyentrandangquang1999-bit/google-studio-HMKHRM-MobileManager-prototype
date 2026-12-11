@@ -376,7 +376,7 @@ export default function ManagerWorkspaceHub() {
                   Công cụ kiểm thử
                 </p>
                 <p className="text-[11px] text-slate-500 truncate">
-                  Danh mục {multiDomainCtx?.manifests.length ?? 104} kịch bản đa miền · Kiểm thử tích hợp · Quản trị dữ liệu
+                  Danh mục {multiDomainCtx ? multiDomainCtx.manifests.length : allDemoTickets.length} kịch bản đa miền · Kiểm thử tích hợp · Quản trị dữ liệu
                 </p>
               </div>
             </div>
@@ -432,33 +432,39 @@ export default function ManagerWorkspaceHub() {
                     </button>
                   </div>
 
-                  {/* 1B. R1.2 Multi-Domain QC Controller Entry (104 Canonical Scenarios across 6 Groups) */}
+                  {/* 1B. R1.2.3 Dedicated Domain QC Hub Entry (Dynamic Scenario Counts) */}
                   <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
                     <div className="space-y-1">
                       <div className="flex items-center gap-1.5 text-[11px] font-medium text-[#446E8A]">
                         <Gauge className="w-3.5 h-3.5 shrink-0" />
-                        <span>Bộ điều khiển Kiểm thử Đa miền R1.2</span>
+                        <span>Trung tâm Kiểm thử Nghiệp vụ Chuyên biệt R1.2.3</span>
                       </div>
                       <h3 className="text-sm font-bold text-slate-900 font-display leading-snug">
-                        Danh mục 104 kịch bản chuẩn Đa miền (SC · SW · SRC · LV · LVC · XDOM)
+                        Danh mục {multiDomainCtx ? multiDomainCtx.manifests.length : allDemoTickets.length} kịch bản chuẩn Đa miền (SC · SW · SRC · LV · LVC · XDOM)
                       </h3>
                       <p className="text-xs text-slate-600 leading-relaxed">
-                        Mở Bộ điều khiển QC độc lập để chạy kiểm thử tự động, đối chiếu dữ liệu
-                        trước/sau (Before/After Diff) và đặt lại dữ liệu cô lập từng miền mà không
-                        ảnh hưởng SC-01..SC-30.
+                        Mở Trung tâm QC và bộ điều khiển chuyên biệt cho từng miền nghiệp vụ để chạy kiểm chứng sâu, ghi nhận kết quả Human BA Review và khôi phục dữ liệu theo nhóm phụ thuộc.
                       </p>
-                      <p className="text-[11px] text-slate-500 font-mono tabular-nums pt-0.5">
-                        30 SC · 15 SW · 15 SRC · 24 LV · 12 LVC · 8 XDOM
-                      </p>
+                      {multiDomainCtx && (
+                        <p className="text-[11px] text-slate-500 font-mono tabular-nums pt-0.5">
+                          {multiDomainCtx.getDomainRollupMetrics("ATTENDANCE").totalScenarios} SC ·{" "}
+                          {multiDomainCtx.getDomainRollupMetrics("SHIFT_SWAP").totalScenarios} SW ·{" "}
+                          {multiDomainCtx.getDomainRollupMetrics("SHIFT_REGISTRATION_CANCELLATION").totalScenarios} SRC ·{" "}
+                          {multiDomainCtx.getDomainRollupMetrics("LEAVE_REQUEST").totalScenarios} LV ·{" "}
+                          {multiDomainCtx.getDomainRollupMetrics("LEAVE_CANCEL_REQUEST").totalScenarios} LVC ·{" "}
+                          {multiDomainCtx.getDomainRollupMetrics("CROSS_DOMAIN").totalScenarios} XDOM
+                        </p>
+                      )}
                     </div>
 
                     <button
                       type="button"
+                      data-testid="manager-home-open-qc-hub"
                       onClick={() => navigate("/manager/qc")}
-                      className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold flex items-center justify-between gap-2 transition-colors"
+                      className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-[#558BAD] hover:bg-[#446E8A] text-white text-xs font-semibold flex items-center justify-between gap-2 transition-colors"
                     >
                       <span className="truncate">
-                        Mở Bộ điều khiển Kiểm thử Đa miền (/manager/qc)
+                        Mở Trung tâm Kiểm thử Nghiệp vụ (/manager/qc)
                       </span>
                       <ChevronRight className="w-4 h-4 shrink-0" />
                     </button>

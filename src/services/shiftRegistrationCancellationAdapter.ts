@@ -498,7 +498,11 @@ export class LocalDemoSrcApprovalAdapter {
 
   public commitSrcDecision(
     input: CommitSrcDecisionInput,
-    actor: ManagerDemoPersona
+    actor: ManagerDemoPersona,
+    options?: {
+      simulateMidTransactionFailure?: boolean;
+      simulatePostCommitNotificationFailure?: boolean;
+    }
   ): MultiDomainAdapterResult<SrcDetailView> {
     const detRes = this.getSrcDetail(input.requestId, actor);
     if (detRes.ok === false) return detRes;
@@ -521,9 +525,8 @@ export class LocalDemoSrcApprovalAdapter {
       };
     }
 
-    if (this.store.qcNextCommitSimulatedError) {
-      const sim = this.store.qcNextCommitSimulatedError;
-      this.store.qcNextCommitSimulatedError = null;
+    const sim = this.store.consumeSimulatedErrorForEntity(det.request.requestId);
+    if (sim) {
       return {
         ok: false,
         httpStatus: sim.httpStatus,
@@ -577,6 +580,17 @@ export class LocalDemoSrcApprovalAdapter {
     const isOfficialConsuming =
       det.employee.employmentStage === "OFFICIAL" &&
       reg.consumedOfficialQuotaSlot;
+
+    // AC-SRC-14: Mid-transaction persistence failure rolls back atomically with zero partial state
+    if (options?.simulateMidTransactionFailure) {
+      return {
+        ok: false,
+        httpStatus: 409,
+        code: "ATOMIC_PERSISTENCE_ROLLBACK",
+        message:
+          "Lỗi lưu trữ giữa giao dịch — hệ thống đã hoàn tác nguyên tử, bảo toàn trạng thái đăng ký ca và định mức slot.",
+      };
+    }
 
     if (input.decision === "APPROVE") {
       reg.status = "REJECTED";
@@ -632,6 +646,23 @@ export class LocalDemoSrcApprovalAdapter {
       });
     }
 
+    // AC-SRC-17: Post-commit notification failure MUST NOT roll back the committed decision
+    if (options?.simulatePostCommitNotificationFailure) {
+      req.postCommitNotificationStatus = "FAILED_LOGGED";
+      req.auditTrail.push({
+        eventId: `AUD-${req.requestId}-NOTIF-${req.version}`,
+        atDisplay: nowVi,
+        actorName: "Dịch vụ Thông báo",
+        actorRole: "SYSTEM",
+        actionLabelVi: "Ghi nhận lỗi gửi thông báo sau commit",
+        detailVi:
+          "Gửi push notification thất bại tạm thời — đã ghi log retry, không hoàn tác quyết định đã lưu thành công.",
+        tone: "WARNING",
+      });
+    } else {
+      req.postCommitNotificationStatus = "SENT";
+    }
+
     this.store.recordPostMutationSnapshot(req.requestId);
     if (req.scenarioCode) {
       this.store.recordPostMutationSnapshot(req.scenarioCode);
@@ -645,11 +676,13 @@ export class LocalDemoSrcApprovalAdapter {
   // ==========================================================================
 
   /**
-   * VAL-SRC-WD-01..05: Employee withdraws a PENDING cancellation request.
-   * Distinct from Manager REJECTED; leaves registration PENDING & quota unchanged.
+   * VAL-SRC-WD-01..05 & AC-SRC-WD-03: Employee withdraws a PENDING cancellation request.
+   * Enforces owner check (CANCEL_WITHDRAW_NOT_OWNER), processed guard (CANCEL_WITHDRAW_ALREADY_PROCESSED),
+   * and pending-only guard (CANCEL_WITHDRAW_ONLY_PENDING), recording withdrawnBy + withdrawnAt.
    */
   public employeeWithdrawPendingSrc(
-    requestId: string
+    requestId: string,
+    actorEmployeeId?: string
   ): MultiDomainAdapterResult<ShiftRegistrationCancellationRequest> {
     const req = this.store.state.srcRequests.find((r) => r.requestId === requestId);
     if (!req) {
@@ -660,11 +693,32 @@ export class LocalDemoSrcApprovalAdapter {
         message: "Không tìm thấy yêu cầu hủy đăng ký ca.",
       };
     }
+    if (actorEmployeeId && actorEmployeeId !== req.employeeId) {
+      return {
+        ok: false,
+        httpStatus: 403,
+        code: "CANCEL_WITHDRAW_NOT_OWNER",
+        message:
+          "Chỉ nhân viên tạo yêu cầu mới được phép thu hồi yêu cầu hủy đăng ký ca của chính mình.",
+      };
+    }
+    if (
+      req.status === "APPROVED" ||
+      req.status === "REJECTED" ||
+      req.status === "AUTO_REJECTED"
+    ) {
+      return {
+        ok: false,
+        httpStatus: 409,
+        code: "CANCEL_WITHDRAW_ALREADY_PROCESSED",
+        message: `Yêu cầu đã được xử lý kết thúc (${req.status}), không thể thu hồi.`,
+      };
+    }
     if (req.status !== "PENDING") {
       return {
         ok: false,
         httpStatus: 409,
-        code: "SRC_WITHDRAW_NOT_PENDING",
+        code: "CANCEL_WITHDRAW_ONLY_PENDING",
         message: `Chỉ được thu hồi khi yêu cầu đang Chờ duyệt (hiện tại: ${req.status}).`,
       };
     }
@@ -673,6 +727,7 @@ export class LocalDemoSrcApprovalAdapter {
     req.status = "WITHDRAWN";
     req.version += 1;
     req.withdrawnAtDisplay = nowVi;
+    req.withdrawnByEmployeeId = actorEmployeeId ?? req.employeeId;
     req.auditTrail.push({
       eventId: `AUD-${req.requestId}-WD-${req.version}`,
       atDisplay: nowVi,
@@ -828,6 +883,16 @@ export class LocalDemoSrcApprovalAdapter {
         message: "Không tìm thấy đăng ký ca.",
       };
     }
+    // AC-SRC-11: If SRC approval already cancelled the registration, roster approval MUST fail closed
+    if (reg.status === "REJECTED") {
+      return {
+        ok: false,
+        httpStatus: 409,
+        code: "REGISTRATION_ALREADY_CANCELLED_BY_SRC",
+        message:
+          "Đăng ký ca đã bị hủy theo yêu cầu hủy đăng ký ca trước đó; không thể chuyển thành phân công.",
+      };
+    }
     const nowVi = formatNowVietnamDisplay();
     const assignmentId = reg.linkedAssignmentId ?? `ASG-FROM-${reg.registrationId}`;
     reg.status = "APPROVED";
@@ -867,6 +932,88 @@ export class LocalDemoSrcApprovalAdapter {
       }
     }
     return { ok: true, data: { assignmentId, closedSrcIds } };
+  }
+
+  /**
+   * AC-SRC-12: Normal Roster rejection of ShiftRegistration releases quota once
+   * and auto-closes any pending SRC as AUTO_REJECTED without double-releasing the slot.
+   */
+  public systemRejectRegistrationAndAutoCloseSrc(
+    registrationId: string
+  ): MultiDomainAdapterResult<{ closedSrcIds: string[]; availableSlotsAfter: number }> {
+    const reg = this.store.state.registrations.find(
+      (r) => r.registrationId === registrationId
+    );
+    if (!reg) {
+      return {
+        ok: false,
+        httpStatus: 404,
+        code: "REGISTRATION_NOT_FOUND",
+        message: "Không tìm thấy đăng ký ca.",
+      };
+    }
+    if (reg.status !== "PENDING") {
+      return {
+        ok: false,
+        httpStatus: 409,
+        code: "REGISTRATION_NOT_PENDING",
+        message: `Đăng ký ca đã ở trạng thái ${reg.status}.`,
+      };
+    }
+    const shift = this.store.state.shifts.find(
+      (s) => s.shiftInstanceId === reg.shiftInstanceId
+    )!;
+    const emp = this.store.state.employees.find(
+      (e) => e.employeeId === reg.employeeId
+    );
+    const bucket = shift.skillQuotas[reg.requestedSkillTagId];
+    const nowVi = formatNowVietnamDisplay();
+
+    reg.status = "REJECTED";
+    if (emp?.employmentStage === "OFFICIAL" && reg.consumedOfficialQuotaSlot) {
+      bucket.officialHeldCount = Math.max(0, bucket.officialHeldCount - 1);
+      bucket.availableSlots = Math.min(
+        bucket.totalQuota,
+        bucket.availableSlots + 1
+      );
+      reg.consumedOfficialQuotaSlot = false;
+    } else {
+      bucket.probationPendingCount = Math.max(
+        0,
+        bucket.probationPendingCount - 1
+      );
+    }
+
+    const closedSrcIds: string[] = [];
+    for (const req of this.store.state.srcRequests) {
+      if (req.registrationId === registrationId && req.status === "PENDING") {
+        req.status = "AUTO_REJECTED";
+        req.version += 1;
+        req.autoRejectedAtDisplay = nowVi;
+        req.autoRejectedReasonVi =
+          "Hệ thống tự động đóng do Quản lý đã từ chối Đăng ký ca từ màn Xếp lịch (slot đã được hoàn 1 lần duy nhất, không hoàn trùng).";
+        req.auditTrail.push({
+          eventId: `AUD-${req.requestId}-AUTOREJ-${req.version}`,
+          atDisplay: nowVi,
+          actorName: "Hệ thống Xếp lịch",
+          actorRole: "SYSTEM",
+          actionLabelVi: "Tự động đóng (Đăng ký ca bị từ chối khi xếp lịch)",
+          detailVi: req.autoRejectedReasonVi,
+          tone: "WARNING",
+        });
+        this.store.recordPostMutationSnapshot(req.requestId);
+        if (req.scenarioCode) this.store.recordPostMutationSnapshot(req.scenarioCode);
+        closedSrcIds.push(req.requestId);
+      }
+    }
+
+    return {
+      ok: true,
+      data: {
+        closedSrcIds,
+        availableSlotsAfter: bucket.availableSlots,
+      },
+    };
   }
 }
 

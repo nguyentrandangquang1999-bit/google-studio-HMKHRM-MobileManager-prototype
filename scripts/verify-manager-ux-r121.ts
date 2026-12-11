@@ -163,14 +163,14 @@ console.log(
 verify(
   "BUILD-ID",
   "PURE_ENGINE_UNIT",
-  "Build identity matches R1.2.2 target (APP_BUILD_NOTE & APP_BUILD_ID)",
+  "Build identity matches R1.3.0 target (APP_BUILD_NOTE & APP_BUILD_ID)",
   () => {
     assert(
-      APP_BUILD_NOTE === "HMK Mobile — Manager Approval Suite R1.2.2",
+      APP_BUILD_NOTE === "HMK Mobile — Manager Approval Suite R1.3.0",
       `Unexpected APP_BUILD_NOTE: ${APP_BUILD_NOTE}`
     );
     assert(
-      APP_BUILD_ID === "10/12/2026 16:45",
+      APP_BUILD_ID === "10/12/2026 23:55",
       `Unexpected APP_BUILD_ID: ${APP_BUILD_ID}`
     );
   }
@@ -209,8 +209,8 @@ verify(
       "Bottom navigation must replace raw App NV label with Cá nhân in R1.2.2"
     );
     assert(
-      html.includes("Danh mục 104 kịch bản đa miền"),
-      "ManagerWorkspaceHub collapsed QA section must mention multi-domain 104 scenarios"
+      html.includes("Danh mục 116 kịch bản đa miền"),
+      "ManagerWorkspaceHub collapsed QA section must derive dynamic 116 multi-domain scenarios"
     );
     const profileHtml = renderWithManagerShell("/manager/profile");
     assert(
@@ -298,7 +298,7 @@ verify(
       "Ca làm việc liên quan",
       "Thông tin nhường ca",
       "Người nhường ca",
-      "Chuyển giao ca",
+      "Chuyển giao dự kiến",
       "Người nhận ca",
       "Lý do yêu cầu",
       "Điều kiện xử lý",

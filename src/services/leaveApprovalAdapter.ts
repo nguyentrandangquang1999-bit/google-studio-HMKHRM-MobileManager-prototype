@@ -89,6 +89,8 @@ export function computeR2ShiftLeaveConversion(params: {
   if (
     !policyRule ||
     policyRule.standardLeaveMinutes === null ||
+    policyRule.standardLeaveMinutes === undefined ||
+    !Number.isFinite(policyRule.standardLeaveMinutes) ||
     policyRule.standardLeaveMinutes <= 0
   ) {
     return {
@@ -97,7 +99,7 @@ export function computeR2ShiftLeaveConversion(params: {
       errorMessageVi: `Ca làm việc (${globalShiftId}) chưa được cấu hình định mức phút quy đổi phép (standardLeaveMinutes) trong phiên bản chính sách. Hệ thống chặn quy đổi và tuyệt đối không mặc định chia 480 phút.`,
     };
   }
-  if (leaveMinutes <= 0) {
+  if (!Number.isFinite(leaveMinutes) || leaveMinutes <= 0) {
     return {
       ok: false,
       errorCode: "INVALID_LEAVE_MINUTES",
@@ -105,20 +107,43 @@ export function computeR2ShiftLeaveConversion(params: {
     };
   }
 
+  // FIX-03 (HH-783 R2.0 · BR-R2-02 / BR-R2-11):
+  // Mandatory PRE-ROUNDING range guard on exact unrounded ratio (leaveMinutes / standardLeaveMinutes)
+  // BEFORE thousandths discretization and BEFORE policy rounding (HALF_DAY_NEAREST / MINIMUM_BLOCK_CEIL).
+  if (leaveMinutes < 0 || leaveMinutes > policyRule.standardLeaveMinutes) {
+    const exactRatioStr = (leaveMinutes / policyRule.standardLeaveMinutes).toFixed(4);
+    return {
+      ok: false,
+      errorCode: "CONVERTED_DAYS_OUT_OF_RANGE",
+      errorMessageVi: `Tỷ lệ quy đổi thô trước làm tròn của ca (${leaveMinutes}/${policyRule.standardLeaveMinutes} phút = ${exactRatioStr} ngày) vượt ngoài biên hợp lệ [0.0 .. 1.0 ngày/ca]. Hệ thống chặn cấu hình lỗi và không tự làm tròn hay cắt trần 1.0 ngày.`,
+    };
+  }
+
   const rawThousandths = Math.round(
     (leaveMinutes * 1000) / policyRule.standardLeaveMinutes
   );
+  if (rawThousandths < 0 || rawThousandths > 1000) {
+    return {
+      ok: false,
+      errorCode: "CONVERTED_DAYS_OUT_OF_RANGE",
+      errorMessageVi: `Giá trị ngày phép thô trước làm tròn (${formatThousandthsToDaysVi(
+        rawThousandths
+      )}) vượt ngoài biên hợp lệ [0.0 .. 1.0 ngày/ca].`,
+    };
+  }
+
   const convertedThousandths = applyPolicyRoundingThousandths(
     rawThousandths,
     policyRule.minimumLeaveBlockThousandths,
     policyRule.roundingRule
   );
 
+  // Mandatory POST-ROUNDING range guard [0.0 .. 1.0]:
   if (convertedThousandths < 0 || convertedThousandths > 1000) {
     return {
       ok: false,
       errorCode: "CONVERTED_DAYS_OUT_OF_RANGE",
-      errorMessageVi: `Giá trị ngày phép quy đổi của ca (${formatThousandthsToDaysVi(
+      errorMessageVi: `Giá trị ngày phép quy đổi sau làm tròn của ca (${formatThousandthsToDaysVi(
         convertedThousandths
       )}) vượt ngoài biên hợp lệ [0.0 .. 1.0 ngày/ca].`,
     };
@@ -379,10 +404,18 @@ export class LocalDemoLeaveApprovalAdapter {
       const sh = this.store.state.shifts.find(
         (s) => s.shiftInstanceId === lv.shiftInstanceId
       );
+      const targetVer =
+        lv.policyVersionId ?? lv.calculationSnapshot?.policyVersionId;
       const rule = sh
         ? this.store.state.policyRules.find(
+            (r) =>
+              r.globalShiftId === sh.globalShiftId &&
+              (!targetVer || r.policyVersionId === targetVer)
+          ) ??
+          this.store.state.policyRules.find(
             (r) => r.globalShiftId === sh.globalShiftId
-          ) ?? null
+          ) ??
+          null
         : null;
       const conv = lv.calculationSnapshot
         ? lv.calculationSnapshot.shiftConvertedDaysThousandths
@@ -458,10 +491,18 @@ export class LocalDemoLeaveApprovalAdapter {
           (a) => a.assignmentId === req.assignmentId
         ) ?? null
       : null;
+    const targetPolicyVersionId =
+      req.policyVersionId ?? req.calculationSnapshot?.policyVersionId;
     const policyRule =
       this.store.state.policyRules.find(
+        (r) =>
+          r.globalShiftId === shift.globalShiftId &&
+          (!targetPolicyVersionId || r.policyVersionId === targetPolicyVersionId)
+      ) ??
+      this.store.state.policyRules.find(
         (r) => r.globalShiftId === shift.globalShiftId
-      ) ?? null;
+      ) ??
+      null;
 
     const computedConversion =
       req.leaveType === "UNPAID"
@@ -495,6 +536,12 @@ export class LocalDemoLeaveApprovalAdapter {
               roundingRuleApplied: "EXACT_RATIO" as const,
               capturedAtDisplay: req.submittedAtDisplay,
             },
+          }
+        : req.status === "APPROVED" && req.calculationSnapshot
+        ? {
+            // BR-R2-04 / BR-R2-46..54: Committed historical snapshot is immutable (no retroactive recalculation)
+            ok: true as const,
+            snapshot: req.calculationSnapshot,
           }
         : computeR2ShiftLeaveConversion({
             leaveMinutes: req.leaveMinutes,
@@ -1182,9 +1229,8 @@ export class LocalDemoLeaveApprovalAdapter {
       };
     }
 
-    if (this.store.qcNextCommitSimulatedError) {
-      const sim = this.store.qcNextCommitSimulatedError;
-      this.store.qcNextCommitSimulatedError = null;
+    const sim = this.store.consumeSimulatedErrorForEntity(det.request.requestId);
+    if (sim) {
       return {
         ok: false,
         httpStatus: sim.httpStatus,
@@ -1895,9 +1941,10 @@ export class LocalDemoLeaveApprovalAdapter {
       };
     }
 
-    if (this.store.qcNextCommitSimulatedError) {
-      const sim = this.store.qcNextCommitSimulatedError;
-      this.store.qcNextCommitSimulatedError = null;
+    const sim = this.store.consumeSimulatedErrorForEntity(
+      det.cancelRequest.cancelRequestId
+    );
+    if (sim) {
       return {
         ok: false,
         httpStatus: sim.httpStatus,
@@ -1989,6 +2036,45 @@ export class LocalDemoLeaveApprovalAdapter {
           )} từ ${cancelReq.cancelRequestCode} (đơn gốc ${target.requestCode}).`,
           createdAtDisplay: nowVi,
         });
+
+        // AC-R2-14: Recompute daily bucket and promote remaining active PENDING reservations on same workDate
+        const bucketAfter = this.computeAnnualDailyBucket(
+          cancelReq.employeeId,
+          cancelReq.businessWorkDate,
+          cancelReq.businessWorkDateIso
+        );
+        let remainingPendingCap = bucketAfter.pendingReservationThousandths;
+        const siblingPendingLeaves = this.store.state.leaveRequests.filter(
+          (l) =>
+            l.employeeId === cancelReq.employeeId &&
+            l.businessWorkDateIso === cancelReq.businessWorkDateIso &&
+            l.leaveType === "ANNUAL_LEAVE" &&
+            !l.isLegacyHistoricalMultiShift &&
+            l.status === "PENDING" &&
+            l.reservationStatus === "ACTIVE"
+        );
+        for (const sib of siblingPendingLeaves) {
+          const sibConv =
+            sib.calculationSnapshot?.shiftConvertedDaysThousandths ?? 0;
+          const alloc = Math.min(remainingPendingCap, sibConv);
+          const prevRes = sib.reservedDaysThousandths;
+          sib.reservedDaysThousandths = alloc;
+          remainingPendingCap = Math.max(0, remainingPendingCap - alloc);
+          if (alloc > prevRes) {
+            this.store.state.leaveLedger.push({
+              ledgerEntryId: `LED-PROM-${sib.requestId}-${cancelReq.version}`,
+              employeeId: sib.employeeId,
+              businessWorkDateIso: sib.businessWorkDateIso,
+              requestId: sib.requestId,
+              transactionType: "RESERVATION_HOLD",
+              deltaDaysThousandths: -(alloc - prevRes),
+              noteVi: `Tái phân bổ giữ chỗ +${formatThousandthsToDaysVi(
+                alloc - prevRes
+              )} cho đơn chờ duyệt ${sib.requestCode} sau khi hủy ${target.requestCode} (AC-R2-14).`,
+              createdAtDisplay: nowVi,
+            });
+          }
+        }
       }
 
       // STRICT RULE (BR-R2-29 / BR-R2-45): DO NOT touch assignments, registrations, or closed swaps!
@@ -2122,6 +2208,360 @@ export class LocalDemoLeaveApprovalAdapter {
     this.store.state.leaveCancelRequests.push(created);
     return { ok: true, data: created };
   }
+
+  /**
+   * FR-LV-11 & BR-R2-25: Employee cancels a PENDING leave request directly without
+   * creating a LeaveCancelRequest. Releases ACTIVE reservation immediately with
+   * zero LEAVE_CANCEL_REVERSE ledger entries.
+   */
+  public employeeCancelPendingLeaveDirectly(
+    requestId: string
+  ): MultiDomainAdapterResult<LeaveApprovalRequest> {
+    const req = this.store.state.leaveRequests.find((l) => l.requestId === requestId);
+    if (!req) {
+      return {
+        ok: false,
+        httpStatus: 404,
+        code: "LEAVE_REQUEST_NOT_FOUND",
+        message: "Không tìm thấy đơn nghỉ phép.",
+      };
+    }
+    if (req.status !== "PENDING") {
+      return {
+        ok: false,
+        httpStatus: 409,
+        code: "DIRECT_CANCEL_REQUIRES_PENDING",
+        message:
+          "Chỉ đơn nghỉ phép đang Chờ duyệt mới được hủy trực tiếp; đơn Đã duyệt phải tạo Đơn hủy nghỉ phép.",
+      };
+    }
+    const nowVi = formatNowVietnamDisplay();
+    req.status = "CANCELLED";
+    req.version += 1;
+    if (req.leaveType === "ANNUAL_LEAVE" && req.reservationStatus === "ACTIVE") {
+      this.store.state.leaveLedger.push({
+        ledgerEntryId: `LED-DIRCAN-${req.requestId}-${req.version}`,
+        employeeId: req.employeeId,
+        businessWorkDateIso: req.businessWorkDateIso,
+        requestId: req.requestId,
+        transactionType: "RESERVATION_RELEASE",
+        deltaDaysThousandths: 0,
+        noteVi: `Nhân viên hủy trực tiếp đơn đang chờ duyệt ${req.requestCode} — giải phóng giữ chỗ (không qua LeaveCancelRequest).`,
+        createdAtDisplay: nowVi,
+      });
+    }
+    req.reservationStatus =
+      req.leaveType === "ANNUAL_LEAVE" ? "RELEASED" : "NONE";
+    req.reservedDaysThousandths = 0;
+    req.auditTrail.push({
+      eventId: `AUD-${req.requestId}-DIRCAN-${req.version}`,
+      atDisplay: nowVi,
+      actorName: "Nhân viên",
+      actorRole: "Nhân viên",
+      actionLabelVi: "Nhân viên hủy trực tiếp đơn chờ duyệt",
+      detailVi: "Đơn đang PENDING được hủy trực tiếp và giải phóng giữ chỗ ngay lập tức.",
+      tone: "WARNING",
+    });
+    this.store.recomputeAllLeaveBalances();
+    this.store.recordPostMutationSnapshot(req.requestId);
+    if (req.scenarioCode) this.store.recordPostMutationSnapshot(req.scenarioCode);
+    return { ok: true, data: req };
+  }
 }
 
 export const leaveApprovalAdapter = new LocalDemoLeaveApprovalAdapter();
+
+export interface Lv28SubordinateVariantCheck {
+  variantId: "LV-28-A" | "LV-28-B" | "LV-28-C" | "LV-28-D" | "LV-28-E" | "LV-28-F";
+  labelVi: string;
+  expectedDisposition: "BLOCK" | "ALLOW";
+  expectedErrorCode: string | null;
+  passed: boolean;
+  untouchedInvariantsVerified: {
+    leaveRequestStatus: boolean;
+    leaveReservation: boolean;
+    annualDailyBucket: boolean;
+    leaveBalance: boolean;
+    leaveLedger: boolean;
+    shiftAssignment: boolean;
+    calculationSnapshot: boolean;
+  } | null;
+  detailVi: string;
+}
+
+/**
+ * FIX-03 (HH-783 R2.0 · BR-R2-01..04, BR-R2-09..12, AC-R2-03):
+ * Runs all 6 subordinate conversion-guard test variants inside canonical scenario LV-28
+ * against isolated MultiDomainOperationalStore instances, verifying pre-rounding & post-rounding
+ * guards and all 7 untouched state invariants on every blocked variant.
+ */
+export function runLv28SubordinateVariantsVerification(
+  actor: ManagerDemoPersona
+): { allPassed: boolean; variants: Lv28SubordinateVariantCheck[] } {
+  const specs: Array<{
+    variantId: Lv28SubordinateVariantCheck["variantId"];
+    labelVi: string;
+    leaveMinutes: number;
+    standardLeaveMinutes: number | null;
+    roundingRule: LeavePolicyVersionShiftRule["roundingRule"];
+    minimumLeaveBlockThousandths: number;
+    expectedDisposition: "BLOCK" | "ALLOW";
+    expectedErrorCode: string | null;
+  }> = [
+    {
+      variantId: "LV-28-A",
+      labelVi: "600/480 phút (thô 1.25 > 1.0, EXACT_RATIO sau làm tròn 1.25 > 1.0) -> CHẶN",
+      leaveMinutes: 600,
+      standardLeaveMinutes: 480,
+      roundingRule: "EXACT_RATIO",
+      minimumLeaveBlockThousandths: 500,
+      expectedDisposition: "BLOCK",
+      expectedErrorCode: "CONVERTED_DAYS_OUT_OF_RANGE",
+    },
+    {
+      variantId: "LV-28-B",
+      labelVi: "550/480 phút + HALF_DAY_NEAREST (thô 1.1458 > 1.0 dù làm tròn 0.5 gần nhất sẽ về 1.0) -> CHẶN TRƯỚC LÀM TRÒN",
+      leaveMinutes: 550,
+      standardLeaveMinutes: 480,
+      roundingRule: "HALF_DAY_NEAREST",
+      minimumLeaveBlockThousandths: 500,
+      expectedDisposition: "BLOCK",
+      expectedErrorCode: "CONVERTED_DAYS_OUT_OF_RANGE",
+    },
+    {
+      variantId: "LV-28-C",
+      labelVi: "480/480 phút (thô = 1.0, sau làm tròn = 1.0) -> CHO PHÉP DUYỆT HỢP LỆ",
+      leaveMinutes: 480,
+      standardLeaveMinutes: 480,
+      roundingRule: "EXACT_RATIO",
+      minimumLeaveBlockThousandths: 500,
+      expectedDisposition: "ALLOW",
+      expectedErrorCode: null,
+    },
+    {
+      variantId: "LV-28-D",
+      labelVi: "470/480 phút + MINIMUM_BLOCK_CEIL 0.6d (thô 0.979 <= 1.0 nhưng làm tròn lên 1.2 > 1.0) -> CHẶN SAU LÀM TRÒN",
+      leaveMinutes: 470,
+      standardLeaveMinutes: 480,
+      roundingRule: "MINIMUM_BLOCK_CEIL",
+      minimumLeaveBlockThousandths: 600,
+      expectedDisposition: "BLOCK",
+      expectedErrorCode: "CONVERTED_DAYS_OUT_OF_RANGE",
+    },
+    {
+      variantId: "LV-28-E",
+      labelVi: "Thiếu standardLeaveMinutes (null) -> CHẶN MISSING_SHIFT_CONVERSION_CONFIG (không fallback 480)",
+      leaveMinutes: 480,
+      standardLeaveMinutes: null,
+      roundingRule: "EXACT_RATIO",
+      minimumLeaveBlockThousandths: 500,
+      expectedDisposition: "BLOCK",
+      expectedErrorCode: "MISSING_SHIFT_CONVERSION_CONFIG",
+    },
+    {
+      variantId: "LV-28-F",
+      labelVi: "480.2/480 phút (thô 1.000417 vượt 1.0 một lượng epsilon dù Math.round phần nghìn = 1000) -> CHẶN TRƯỚC LÀM TRÒN",
+      leaveMinutes: 480.2,
+      standardLeaveMinutes: 480,
+      roundingRule: "EXACT_RATIO",
+      minimumLeaveBlockThousandths: 500,
+      expectedDisposition: "BLOCK",
+      expectedErrorCode: "CONVERTED_DAYS_OUT_OF_RANGE",
+    },
+  ];
+
+  const variants: Lv28SubordinateVariantCheck[] = specs.map((spec) => {
+    const isolatedStore = new MultiDomainOperationalStore();
+    const adapter = new LocalDemoLeaveApprovalAdapter(isolatedStore);
+    const req = isolatedStore.state.leaveRequests.find(
+      (r) => r.requestId === "LV-REQ-028"
+    )!;
+    const shift = isolatedStore.state.shifts.find(
+      (s) => s.shiftInstanceId === req.shiftInstanceId
+    )!;
+
+    // Bind isolated globalShiftId + policyVersionId so variant policyRule resolves deterministically
+    const variantGlobalShiftId = `GS-LV28-${spec.variantId}`;
+    const variantPolicyVersionId = "LP-R2-2026-LV28-VAR";
+    shift.globalShiftId = variantGlobalShiftId;
+    req.policyVersionId = variantPolicyVersionId;
+    req.leaveMinutes = spec.leaveMinutes;
+    const updatedRule: LeavePolicyVersionShiftRule = {
+      policyVersionId: variantPolicyVersionId,
+      policyVersionLabel: "Chính sách phép R2.0 (Kiểm thử biến thể LV-28)",
+      globalShiftId: variantGlobalShiftId,
+      standardLeaveMinutes: spec.standardLeaveMinutes,
+      minimumLeaveBlockThousandths: spec.minimumLeaveBlockThousandths,
+      roundingRule: spec.roundingRule,
+      allowNegativeBalance: false,
+    };
+    isolatedStore.state.policyRules.push(updatedRule);
+
+    if (spec.expectedDisposition === "ALLOW") {
+      req.reservationStatus = "ACTIVE";
+      req.reservedDaysThousandths = 1000;
+      isolatedStore.recomputeAllLeaveBalances();
+
+      const unitConv = computeR2ShiftLeaveConversion({
+        leaveMinutes: spec.leaveMinutes,
+        globalShiftId: shift.globalShiftId,
+        policyRule: updatedRule,
+      });
+      const prev = adapter.previewLeaveDecision(
+        { requestId: req.requestId, decision: "APPROVE" },
+        actor
+      );
+      if (unitConv.ok === false || prev.ok === false) {
+        return {
+          variantId: spec.variantId,
+          labelVi: spec.labelVi,
+          expectedDisposition: "ALLOW",
+          expectedErrorCode: null,
+          passed: false,
+          untouchedInvariantsVerified: null,
+          detailVi: `Kỳ vọng ALLOW nhưng bị chặn: ${
+            prev.ok === false
+              ? `${prev.code} (${prev.message})`
+              : unitConv.ok === false
+              ? unitConv.errorCode
+              : ""
+          }`,
+        };
+      }
+      const commit = adapter.commitLeaveDecision(
+        {
+          requestId: req.requestId,
+          decision: "APPROVE",
+          expectedVersion: prev.data.expectedVersion,
+          expectedBucketSignature: prev.data.expectedBucketSignature,
+          previewToken: prev.data.previewToken,
+          managerNote: "Kiểm chứng LV-28-C tỷ lệ chuẩn 480/480 = 1.0 ngày.",
+        },
+        actor
+      );
+      const asgAfter = isolatedStore.state.assignments.find(
+        (a) => a.assignmentId === req.assignmentId
+      )!;
+      const passed =
+        commit.ok === true &&
+        commit.data.request.status === "APPROVED" &&
+        commit.data.request.calculationSnapshot?.shiftConvertedDaysThousandths === 1000 &&
+        asgAfter.status === "REMOVED_BY_LEAVE";
+      return {
+        variantId: spec.variantId,
+        labelVi: spec.labelVi,
+        expectedDisposition: "ALLOW",
+        expectedErrorCode: null,
+        passed,
+        untouchedInvariantsVerified: null,
+        detailVi: passed
+          ? "480/480 = 1.000 ngày -> 200 APPROVED, snapshot=1.0d, gỡ phân công REMOVED_BY_LEAVE."
+          : "Commit LV-28-C không đạt trạng thái APPROVED hợp lệ.",
+      };
+    }
+
+    // BLOCK disposition: snapshot all 7 domain invariants BEFORE preview/commit attempts
+    isolatedStore.recomputeAllLeaveBalances();
+    const statusBefore = `${req.status}@v${req.version}`;
+    const reservationBefore = `${req.reservationStatus}:${req.reservedDaysThousandths}`;
+    const bucketBefore = JSON.stringify(
+      adapter.computeAnnualDailyBucket(
+        req.employeeId,
+        req.businessWorkDate,
+        req.businessWorkDateIso
+      )
+    );
+    const balanceBefore = JSON.stringify(
+      isolatedStore.state.leaveBalances.find(
+        (b) => b.employeeId === req.employeeId
+      )
+    );
+    const ledgerBefore = JSON.stringify(isolatedStore.state.leaveLedger);
+    const assignmentBefore = JSON.stringify(
+      isolatedStore.state.assignments.find(
+        (a) => a.assignmentId === req.assignmentId
+      )
+    );
+    const snapshotBefore = JSON.stringify(req.calculationSnapshot);
+
+    const unitConv = computeR2ShiftLeaveConversion({
+      leaveMinutes: spec.leaveMinutes,
+      globalShiftId: shift.globalShiftId,
+      policyRule: updatedRule,
+    });
+    const prev = adapter.previewLeaveDecision(
+      { requestId: req.requestId, decision: "APPROVE" },
+      actor
+    );
+    const commit = adapter.commitLeaveDecision(
+      {
+        requestId: req.requestId,
+        decision: "APPROVE",
+        expectedVersion: req.version,
+        expectedBucketSignature: "FORCED_PROBE",
+        previewToken: "FORCED_PROBE",
+      },
+      actor
+    );
+
+    const invariants = {
+      leaveRequestStatus: `${req.status}@v${req.version}` === statusBefore,
+      leaveReservation:
+        `${req.reservationStatus}:${req.reservedDaysThousandths}` ===
+        reservationBefore,
+      annualDailyBucket:
+        JSON.stringify(
+          adapter.computeAnnualDailyBucket(
+            req.employeeId,
+            req.businessWorkDate,
+            req.businessWorkDateIso
+          )
+        ) === bucketBefore,
+      leaveBalance:
+        JSON.stringify(
+          isolatedStore.state.leaveBalances.find(
+            (b) => b.employeeId === req.employeeId
+          )
+        ) === balanceBefore,
+      leaveLedger:
+        JSON.stringify(isolatedStore.state.leaveLedger) === ledgerBefore,
+      shiftAssignment:
+        JSON.stringify(
+          isolatedStore.state.assignments.find(
+            (a) => a.assignmentId === req.assignmentId
+          )
+        ) === assignmentBefore,
+      calculationSnapshot:
+        JSON.stringify(req.calculationSnapshot) === snapshotBefore,
+    };
+
+    const allInvariantsUntouched = Object.values(invariants).every(Boolean);
+    const blockedProperly =
+      unitConv.ok === false &&
+      unitConv.errorCode === spec.expectedErrorCode &&
+      prev.ok === false &&
+      prev.httpStatus === 422 &&
+      prev.code === spec.expectedErrorCode &&
+      commit.ok === false &&
+      commit.httpStatus === 422 &&
+      commit.code === spec.expectedErrorCode;
+
+    return {
+      variantId: spec.variantId,
+      labelVi: spec.labelVi,
+      expectedDisposition: "BLOCK",
+      expectedErrorCode: spec.expectedErrorCode,
+      passed: blockedProperly && allInvariantsUntouched,
+      untouchedInvariantsVerified: invariants,
+      detailVi:
+        blockedProperly && allInvariantsUntouched
+          ? `Chặn đúng 422 ${spec.expectedErrorCode}; bảo toàn 7/7 bất biến (Status, Reservation, Bucket, Balance, Ledger, Assignment, Snapshot).`
+          : `Sai lệch chốt chặn hoặc rò rỉ đột biến trên ${spec.variantId}.`,
+    };
+  });
+
+  return {
+    allPassed: variants.every((v) => v.passed),
+    variants,
+  };
+}

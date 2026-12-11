@@ -618,22 +618,34 @@ export function runSupplementalR121InAppVerification(): SupplementalUxBatchRepor
     runCheck(
       "UX-25",
       "UX_REFINEMENT",
-      "Bảo toàn nguyên vẹn danh mục 104 kịch bản chuẩn trong Bộ điều khiển QC (không thổi phồng số lượng)",
+      "Bảo toàn nguyên vẹn 104 kịch bản baseline R1.2 và bổ sung minh bạch 12 kịch bản FRS mới (116 kịch bản chuẩn)",
       "PURE_ENGINE_UNIT",
       () => {
         const store = new MultiDomainOperationalStore();
         const manifests = buildCanonical104ScenarioManifests(store);
+        const baselineCount = manifests.filter(
+          (m) => m.isBaselineR12Scenario
+        ).length;
+        const newFrsCount = manifests.filter(
+          (m) => !m.isBaselineR12Scenario
+        ).length;
         assert(
-          manifests.length === 104,
-          `Số kịch bản chuẩn phải giữ đúng 104, thực tế: ${manifests.length}`
+          manifests.length === 116 &&
+            baselineCount === 104 &&
+            newFrsCount === 12,
+          `Số kịch bản chuẩn phải gồm 104 baseline + 12 FRS mới = 116, thực tế: total=${manifests.length}, baseline=${baselineCount}, new=${newFrsCount}`
         );
-        const r12Scenarios = manifests.filter((m) => m.domain !== "ATTENDANCE");
+        const nonAttScenarios = manifests.filter(
+          (m) => m.domain !== "ATTENDANCE"
+        );
         assert(
-          r12Scenarios.length === 74 &&
-            r12Scenarios.every((m) => m.humanBaReviewStatus === "NOT_REVIEWED"),
-          "Toàn bộ 74 kịch bản mới phải giữ trạng thái NOT_REVIEWED trung thực"
+          nonAttScenarios.length === 86 &&
+            nonAttScenarios.every(
+              (m) => m.humanBaReviewStatus === "NOT_REVIEWED"
+            ),
+          "Toàn bộ 86 kịch bản ngoài Chấm công phải khởi tạo trạng thái NOT_REVIEWED trung thực"
         );
-        return "Danh mục chuẩn giữ đúng 104 kịch bản (30 SC + 15 SW + 15 SRC + 24 LV + 12 LVC + 8 XDOM).";
+        return "Danh mục chuẩn bảo toàn đủ 104 kịch bản baseline và 12 kịch bản FRS mới (30 SC + 17 SW + 18 SRC + 28 LV + 14 LVC + 9 XDOM = 116).";
       }
     ),
 

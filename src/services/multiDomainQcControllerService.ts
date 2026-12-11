@@ -1,20 +1,15 @@
 /**
- * HMK HRM Mobile — Multi-Domain QC Controller & Scenario Manifest Service (R1.2)
+ * HMK HRM Mobile — Shared Multi-Domain QC Engine & Scenario Verification Service (R1.2.3)
  *
- * Manages the canonical 104-scenario catalog:
- * - Attendance Ticket Approval: SC-01..SC-30 (30 scenarios — preserved from R1.1.1.12)
- * - Module A Shift Swap: SW-01..SW-15 (15 scenarios)
- * - Module B Shift Registration Cancellation: SRC-01..SRC-15 (15 scenarios)
- * - Module C1 Leave Request R2.0: LV-01..LV-24 (24 scenarios)
- * - Module C2 Leave Cancellation: LVC-01..LVC-12 (12 scenarios)
- * - Cross-Domain Integration: XDOM-01..XDOM-08 (8 scenarios)
- *
- * Separates:
- * 1) Live Business Request Status
- * 2) QC Execution Status
- * 3) Human BA Review Status (NOT_REVIEWED for all R1.2 additions)
+ * Single canonical QC engine powering QC Hub + all 7 Dedicated Domain QC Controllers.
+ * Enforces:
+ * - QC-03: Deep status/code/Vietnamese-detail assertions + zero-mutation guards on all guard scenarios
+ * - QC-04: Honest separation of EXECUTABLE_FULL_PATH_PASS, EXPECTED_GUARD_PASS, CONTRACT_PENDING_GUARD_PASS
+ * - QC-05: Full 4-domain RBAC & Effective Data Scope verification in XDOM-08 (SW, SRC, LV, and LVC)
+ * - QC-06: Fail-closed scenario dispatch (unknown scenarioId returns INVALID_SCENARIO_ID, never falls through)
  */
 
+import { APP_BUILD_ID } from "@/buildInfo";
 import { MANAGER_DEMO_PERSONAS } from "@/data/managerDemoTickets";
 import { managerTicketApprovalAdapter } from "@/services/managerTicketApprovalAdapter";
 import {
@@ -24,96 +19,416 @@ import {
 } from "@/services/multiDomainApprovalStore";
 import { LocalDemoShiftSwapApprovalAdapter } from "@/services/shiftSwapApprovalAdapter";
 import { LocalDemoSrcApprovalAdapter } from "@/services/shiftRegistrationCancellationAdapter";
-import { LocalDemoLeaveApprovalAdapter } from "@/services/leaveApprovalAdapter";
+import {
+  LocalDemoLeaveApprovalAdapter,
+  runLv28SubordinateVariantsVerification,
+} from "@/services/leaveApprovalAdapter";
+import { isVerificationEvidenceStale } from "@/services/qcReviewPersistenceService";
+import {
+  executeIsolatedAttendanceScenarioVerification,
+  resolveAttendanceQcCanonicalSpec,
+  resolveAttendanceQcExecutionStatus,
+  resolveAttendanceQcExpectedGuardLabelVi,
+} from "@/services/attendanceQcVerificationHelper";
+import {
+  BASELINE_R12_SCENARIO_IDS,
+  DEDICATED_QC_CONTROLLER_ROUTES,
+  MULTI_DOMAIN_CATALOG_ENTRIES,
+  NEW_R123_FRS_SCENARIO_IDS,
+  QC_CATEGORY_LABELS_VI,
+} from "@/services/qcScenarioCatalogData";
 import type {
+  HumanBaReviewStatus,
+  QcDeepAssertionResult,
   QcDomainKey,
-  QcExecutionStatus,
+  QcHumanBaReviewRecord,
+  QcResultClassification,
+  QcScenarioCategoryKey,
   QcScenarioManifest,
   QcScenarioRunVerificationResult,
 } from "@/types/managerMultiDomainApproval";
 
-function findPersonaLabel(personaId: string): string {
-  const p = MANAGER_DEMO_PERSONAS.find((x) => x.id === personaId);
-  return p ? `${p.displayName} — ${p.title}` : personaId;
-}
+export {
+  BASELINE_R12_SCENARIO_IDS,
+  DEDICATED_QC_CONTROLLER_ROUTES,
+  NEW_R123_FRS_SCENARIO_IDS,
+  QC_CATEGORY_LABELS_VI,
+};
 
-function mkManifest(
-  p: Omit<QcScenarioManifest, "requiredPersonaLabelVi" | "businessRequestStatusLabelVi"> & {
-    defaultStatusLabelVi: string;
-  }
-): QcScenarioManifest {
+const BASELINE_SET = new Set<string>(BASELINE_R12_SCENARIO_IDS);
+
+function findPersonaSummary(personaId: string): { labelVi: string; scopeVi: string } {
+  const p = MANAGER_DEMO_PERSONAS.find((x) => x.id === personaId);
+  if (!p) return { labelVi: personaId, scopeVi: "Theo phân quyền hiện hành" };
   return {
-    scenarioId: p.scenarioId,
-    domain: p.domain,
-    titleVi: p.titleVi,
-    businessObjectiveVi: p.businessObjectiveVi,
-    frsAuthorities: p.frsAuthorities,
-    requiredPersonaId: p.requiredPersonaId,
-    requiredPersonaLabelVi: findPersonaLabel(p.requiredPersonaId),
-    targetRoute: p.targetRoute,
-    primaryEntityId: p.primaryEntityId,
-    businessRequestStatusLabelVi: p.defaultStatusLabelVi,
-    qcExecutionStatus: p.qcExecutionStatus,
-    humanBaReviewStatus: p.humanBaReviewStatus,
-    preconditionsVi: p.preconditionsVi,
-    expectedOutcomeVi: p.expectedOutcomeVi,
-    expectedGuardsVi: p.expectedGuardsVi,
-    dependencyGroupId: p.dependencyGroupId,
-    pendingContractNoteVi: p.pendingContractNoteVi,
+    labelVi: `${p.displayName} — ${p.title}`,
+    scopeVi: `${p.dataScope.scopeLevel}: ${p.dataScope.scopeSummaryLabel}`,
   };
 }
 
-export function buildCanonical104ScenarioManifests(
+function parseViDateTimeMs(display: string | null | undefined): number | null {
+  if (!display) return null;
+  const m = display.trim().match(/^(\d{2})\/(\d{2})\/(\d{4})\s+(\d{2}):(\d{2})$/);
+  if (!m) return null;
+  const [, dd, mm, yyyy, hh, min] = m;
+  const ms = Date.parse(`${yyyy}-${mm}-${dd}T${hh}:${min}:00+07:00`);
+  return Number.isNaN(ms) ? null : ms;
+}
+
+export function getDomainTitleVi(domain: QcDomainKey): string {
+  switch (domain) {
+    case "ATTENDANCE":
+      return "Ticket chấm công";
+    case "SHIFT_SWAP":
+      return "Đổi ca";
+    case "SHIFT_REGISTRATION_CANCELLATION":
+      return "Hủy đăng ký ca";
+    case "LEAVE_REQUEST":
+      return "Đơn nghỉ phép";
+    case "LEAVE_CANCEL_REQUEST":
+      return "Đơn hủy nghỉ phép";
+    case "CROSS_DOMAIN":
+      return "Liên miền";
+  }
+}
+
+export function getDomainShortCode(domain: QcDomainKey): string {
+  switch (domain) {
+    case "ATTENDANCE":
+      return "SC";
+    case "SHIFT_SWAP":
+      return "SW";
+    case "SHIFT_REGISTRATION_CANCELLATION":
+      return "SRC";
+    case "LEAVE_REQUEST":
+      return "LV";
+    case "LEAVE_CANCEL_REQUEST":
+      return "LVC";
+    case "CROSS_DOMAIN":
+      return "XDOM";
+  }
+}
+
+export function getDomainGroupLabelVi(
+  domain: QcDomainKey,
+  manifests?: QcScenarioManifest[]
+): string {
+  const countSuffix = manifests
+    ? ` · ${manifests.filter((m) => m.domain === domain).length} kịch bản`
+    : "";
+  return `${getDomainTitleVi(domain)} (${getDomainShortCode(domain)})${countSuffix}`;
+}
+
+export function getDomainCategories(
+  domain: QcDomainKey
+): Array<{ key: QcScenarioCategoryKey; labelVi: string }> {
+  const map: Record<QcDomainKey, QcScenarioCategoryKey[]> = {
+    ATTENDANCE: ["ATT_BASELINE_ACCEPTED"],
+    SHIFT_SWAP: [
+      "SW_APPROVE_REJECT",
+      "SW_RECIPIENT_ELIGIBILITY_GUARD",
+      "SW_TIME_FENCE_BUDGET_SCOPE",
+      "SW_CONCURRENCY_CONTRACT",
+    ],
+    SHIFT_REGISTRATION_CANCELLATION: [
+      "SRC_APPROVE_REJECT_QUOTA",
+      "SRC_TERMINAL_WITHDRAW_AUTO_CLOSE",
+      "SRC_PROBATION_RECURRING_RESUBMIT",
+      "SRC_RACE_CONCURRENCY_SCOPE",
+    ],
+    LEAVE_REQUEST: [
+      "LV_CONVERSION_POLICY_SNAPSHOT",
+      "LV_DAILY_BUCKET_CAP_ORDER",
+      "LV_UNPAID_BALANCE_CONFLICT",
+      "LV_ROSTER_SWAP_CLEANUP",
+      "LV_HISTORICAL_GOVERNANCE_SCOPE",
+    ],
+    LEAVE_CANCEL_REQUEST: [
+      "LVC_APPROVE_REJECT_REVERSAL",
+      "LVC_DAILY_CAP_BUCKET_RECOMPUTE",
+      "LVC_PAST_LOCKED_LIFECYCLE_GUARD",
+      "LVC_NO_AUTO_RESTORE_SCOPE",
+    ],
+    CROSS_DOMAIN: [
+      "XDOM_LEAVE_VS_SWAP",
+      "XDOM_SRC_VS_ROSTER",
+      "XDOM_MISSING_BOTH_BUCKET",
+      "XDOM_RBAC_EFFECTIVE_SCOPE",
+    ],
+  };
+  return map[domain].map((key) => ({ key, labelVi: QC_CATEGORY_LABELS_VI[key] }));
+}
+
+export interface QcDomainRollupMetrics {
+  total: number;
+  totalScenarios: number;
+  baselineCount: number;
+  baselineScenarios: number;
+  newFrsCount: number;
+  newFrsScenarios: number;
+  baAcceptedCount: number;
+  baAcceptedPriorBaselineCount: number;
+  baAcceptedPriorBaseline: number;
+  baAcceptedByHumanCount: number;
+  baAcceptedByHumanBa: number;
+  baInReviewCount: number;
+  baInReview: number;
+  baNeedsRemediationCount: number;
+  baNeedsRemediation: number;
+  baNotReviewedCount: number;
+  baNotReviewed: number;
+  execFullPathPassCount: number;
+  autoFullPathPass: number;
+  execGuardPassCount: number;
+  autoExpectedGuardPass: number;
+  execHistoricalReadOnlyPassCount: number;
+  autoHistoricalReadOnlyPass: number;
+  execContractPendingGuardPassCount: number;
+  autoContractPendingGuardPass: number;
+  currentVerifiedPassTotal: number;
+  execFailedCount: number;
+  execNotRunCount: number;
+  staleEvidenceCount: number;
+  autoStaleCount: number;
+  unresolvedContractOrAuthorityCount: number;
+}
+
+export function resolveEffectiveBaReviewStatus(
+  manifest: QcScenarioManifest,
+  baReviewRecords: Record<string, QcHumanBaReviewRecord>
+): HumanBaReviewStatus {
+  return baReviewRecords[manifest.scenarioId]?.status ?? manifest.humanBaReviewStatus;
+}
+
+export function computeQcDomainRollupMetrics(
+  manifests: QcScenarioManifest[],
+  baReviewRecords: Record<string, QcHumanBaReviewRecord>,
+  verificationResults: Record<string, QcScenarioRunVerificationResult>,
+  currentBuildId: string = APP_BUILD_ID,
+  currentRevision = 0
+): QcDomainRollupMetrics {
+  let baselineCount = 0;
+  let newFrsCount = 0;
+  let baAcceptedPriorBaselineCount = 0;
+  let baAcceptedByHumanCount = 0;
+  let baInReviewCount = 0;
+  let baNeedsRemediationCount = 0;
+  let baNotReviewedCount = 0;
+  let execFullPathPassCount = 0;
+  let execGuardPassCount = 0;
+  let execHistoricalReadOnlyPassCount = 0;
+  let execContractPendingGuardPassCount = 0;
+  let execFailedCount = 0;
+  let execNotRunCount = 0;
+  let staleEvidenceCount = 0;
+  let unresolvedContractOrAuthorityCount = 0;
+
+  for (const m of manifests) {
+    if (m.isBaselineR12Scenario) baselineCount += 1;
+    else newFrsCount += 1;
+
+    if (
+      m.qcExecutionStatus === "CONTRACT_PENDING" ||
+      m.qcExecutionStatus === "BUSINESS_AUTHORITY_PENDING" ||
+      Boolean(m.pendingContractNoteVi)
+    ) {
+      unresolvedContractOrAuthorityCount += 1;
+    }
+
+    const baStatus = resolveEffectiveBaReviewStatus(m, baReviewRecords);
+    if (baStatus === "ACCEPTED_IN_PRIOR_BASELINE") baAcceptedPriorBaselineCount += 1;
+    else if (baStatus === "ACCEPTED_BY_HUMAN_BA") baAcceptedByHumanCount += 1;
+    else if (baStatus === "IN_REVIEW") baInReviewCount += 1;
+    else if (baStatus === "NEEDS_REMEDIATION") baNeedsRemediationCount += 1;
+    else baNotReviewedCount += 1;
+
+    const vr = verificationResults[m.scenarioId];
+    if (!vr) {
+      execNotRunCount += 1;
+    } else {
+      const isStale = isVerificationEvidenceStale(
+        vr,
+        currentBuildId,
+        currentRevision
+      );
+      // FIX-06: Stale evidence runs are strictly excluded from active current-build PASS totals!
+      if (isStale) {
+        staleEvidenceCount += 1;
+      } else if (
+        !vr.passed ||
+        vr.resultClassification === "FAIL" ||
+        vr.resultClassification === "READ_ONLY_VERIFICATION" ||
+        vr.resultClassification === "INVALID_SCENARIO_ID"
+      ) {
+        execFailedCount += 1;
+      } else if (vr.resultClassification === "CONTRACT_PENDING_GUARD_PASS") {
+        execContractPendingGuardPassCount += 1;
+      } else if (vr.resultClassification === "HISTORICAL_READ_ONLY_PASS") {
+        execHistoricalReadOnlyPassCount += 1;
+      } else if (vr.resultClassification === "EXPECTED_GUARD_PASS") {
+        execGuardPassCount += 1;
+      } else if (vr.resultClassification === "EXECUTABLE_FULL_PATH_PASS") {
+        execFullPathPassCount += 1;
+      }
+    }
+  }
+
+  const currentVerifiedPassTotal =
+    execFullPathPassCount +
+    execGuardPassCount +
+    execHistoricalReadOnlyPassCount +
+    execContractPendingGuardPassCount;
+
+  return {
+    total: manifests.length,
+    totalScenarios: manifests.length,
+    baselineCount,
+    baselineScenarios: baselineCount,
+    newFrsCount,
+    newFrsScenarios: newFrsCount,
+    baAcceptedCount: baAcceptedPriorBaselineCount + baAcceptedByHumanCount,
+    baAcceptedPriorBaselineCount,
+    baAcceptedPriorBaseline: baAcceptedPriorBaselineCount,
+    baAcceptedByHumanCount,
+    baAcceptedByHumanBa: baAcceptedByHumanCount,
+    baInReviewCount,
+    baInReview: baInReviewCount,
+    baNeedsRemediationCount,
+    baNeedsRemediation: baNeedsRemediationCount,
+    baNotReviewedCount,
+    baNotReviewed: baNotReviewedCount,
+    execFullPathPassCount,
+    autoFullPathPass: execFullPathPassCount,
+    execGuardPassCount,
+    autoExpectedGuardPass: execGuardPassCount,
+    execHistoricalReadOnlyPassCount,
+    autoHistoricalReadOnlyPass: execHistoricalReadOnlyPassCount,
+    execContractPendingGuardPassCount,
+    autoContractPendingGuardPass: execContractPendingGuardPassCount,
+    currentVerifiedPassTotal,
+    execFailedCount,
+    execNotRunCount,
+    staleEvidenceCount,
+    autoStaleCount: staleEvidenceCount,
+    unresolvedContractOrAuthorityCount,
+  };
+}
+
+export function buildCanonicalScenarioManifests(
   store: MultiDomainOperationalStore = multiDomainApprovalStore
 ): QcScenarioManifest[] {
   // 1. Existing 30 Attendance Ticket Scenarios (SC-01..SC-30)
   const rawTickets = managerTicketApprovalAdapter.getAllRawTicketsForDemoLauncher();
+  const attStatusVi: Record<string, string> = {
+    PENDING: "Chờ duyệt",
+    APPROVED: "Đã duyệt",
+    REJECTED: "Từ chối",
+    CANCELLED: "Đã hủy",
+  };
+
   const attendanceManifests: QcScenarioManifest[] = rawTickets.map((t) => {
-    const statusMap: Record<string, string> = {
-      PENDING: "Chờ duyệt",
-      APPROVED: "Đã duyệt",
-      REJECTED: "Từ chối",
-      CANCELLED: "Đã hủy",
-    };
-    const isReadOnly = t.status !== "PENDING";
     const bId = t.employee.branchId;
     const requiredPersonaId =
       bId === "br-q1"
         ? "mgr-cht-nt"
         : bId === "br-hp"
         ? "mgr-om-north"
-        : bId === "br-cg" || bId === "br-hd"
+        : bId === "br-hd"
         ? "mgr-sup-hn"
         : "mgr-cht-nt";
-    return mkManifest({
+    const persona = findPersonaSummary(requiredPersonaId);
+    const depPlan = store.getScenarioResetDependencyPlan(t.scenarioCode);
+    const execStatus = resolveAttendanceQcExecutionStatus(t.scenarioCode);
+    const canonicalSpec = resolveAttendanceQcCanonicalSpec(t.scenarioCode);
+    const expectedGuardLabelVi =
+      canonicalSpec?.expectedGuardOrErrorCodeVi ??
+      resolveAttendanceQcExpectedGuardLabelVi(t.scenarioCode);
+    const frsRefs = [
+      {
+        packId: "ATTENDANCE-FRS" as const,
+        clauseRef: "Core FRS v1.4.4.2 · Option E / E2.2 · HH-764 · R1.1.1.12",
+        ruleSummaryVi:
+          canonicalSpec?.businessObjectiveVi ??
+          `Kịch bản chuẩn Chấm công ${t.scenarioCode} (${t.violationLabel}) đã nghiệm thu ở baseline R1.1.1.12 và có bộ kiểm chứng thực thi cô lập ở bản dựng hiện tại.`,
+        provenance: "FRS_DERIVED_AUTHORITY" as const,
+      },
+    ];
+    return {
       scenarioId: t.scenarioCode,
       domain: "ATTENDANCE",
+      isBaselineR12Scenario: true,
+      categoryKey: "ATT_BASELINE_ACCEPTED",
+      categoryLabelVi: QC_CATEGORY_LABELS_VI.ATT_BASELINE_ACCEPTED,
       titleVi: t.scenarioTitle,
-      businessObjectiveVi: `Bảo toàn 100% kịch bản chuẩn Chấm công ${t.scenarioCode} từ baseline R1.1.1.12.`,
+      businessObjectiveVi:
+        canonicalSpec?.businessObjectiveVi ??
+        `Bảo toàn 100% kịch bản chuẩn Chấm công ${t.scenarioCode} (${t.violationLabel}) từ baseline R1.1.1.12 và thực thi kiểm chứng hồi quy cô lập trên bản dựng hiện tại.`,
       frsAuthorities: ["Core FRS v1.4.4.2", "Option E / E2.2", "HH-764", "R1.1.1.12"],
+      frsAuthorityRefs: frsRefs,
       requiredPersonaId,
+      requiredPersonaLabelVi: persona.labelVi,
       targetRoute: `/manager/approvals/tickets/${t.id}`,
+      dedicatedControllerRoute: DEDICATED_QC_CONTROLLER_ROUTES.ATTENDANCE,
       primaryEntityId: t.id,
-      defaultStatusLabelVi: statusMap[t.status] ?? t.status,
-      qcExecutionStatus:
-        t.scenarioCode === "SC-24"
-          ? "EXECUTABLE_GUARD_OR_REJECT_PATH"
-          : isReadOnly
-          ? "EXECUTABLE_READ_ONLY_HISTORICAL"
-          : "EXECUTABLE_HAPPY_PATH",
+      businessRequestStatusCode: t.status,
+      businessRequestStatusLabelVi: attStatusVi[t.status] ?? t.status,
+      qcExecutionStatus: execStatus,
       humanBaReviewStatus: "ACCEPTED_IN_PRIOR_BASELINE",
-      preconditionsVi: [`Ticket ${t.ticketCode} (${t.employee.branchName})`],
-      expectedOutcomeVi: [
-        "Giữ nguyên hành vi duyệt, từ chối, đối soát bằng chứng và quyết định R1.1.1.12.",
+      preconditionsVi: [
+        `Ticket ${t.ticketCode} (${t.violationLabel} — ${t.employee.branchName})`,
       ],
-      expectedGuardsVi: ["RBAC + Data Visibility Scope + Kỳ công + Evidence Gate"],
-    });
+      expectedOutcomeVi: canonicalSpec
+        ? [canonicalSpec.expectedStateTransitionVi, canonicalSpec.expectedBusinessImpactVi]
+        : [expectedGuardLabelVi],
+      expectedGuardsVi: [
+        "RBAC + Data Visibility Scope + Kỳ công + Evidence Gate + Bất biến Raw Actual",
+      ],
+      linkedCrossDomainScenarioIds: t.scenarioCode === "SC-09" ? ["XDOM-07"] : [],
+      reviewGuide: {
+        scenarioId: t.scenarioCode,
+        titleVi: t.scenarioTitle,
+        domainLabelVi: "Ticket chấm công",
+        categoryLabelVi: QC_CATEGORY_LABELS_VI.ATT_BASELINE_ACCEPTED,
+        frsTraceabilitySummaryVi:
+          "Core FRS v1.4.4.2 · Option E / E2.2 · HH-764 · R1.1.1.12",
+        requiredPersonaVi: persona.labelVi,
+        effectiveDataScopeVi: persona.scopeVi,
+        seededPreconditionsVi: [
+          `Ticket ${t.ticketCode} (${t.violationLabel}) tại ${t.employee.branchName}`,
+        ],
+        recommendedReviewStepsVi: [
+          `1. Nhấn "Chạy kiểm chứng" để thực thi kiểm chứng hồi quy cô lập trên bản dựng hiện tại (tách biệt với trạng thái nghiệm thu baseline trước).`,
+          `2. Nhấn "Mở kịch bản" để chuyển đúng Persona và mở màn hình chi tiết ${t.ticketCode}.`,
+          `3. Đối soát thông tin ca, bằng chứng, Raw Actual bất biến và thanh điều hướng QC ở đầu trang.`,
+        ],
+        expectedOperationalUiBehaviorVi: canonicalSpec
+          ? [canonicalSpec.expectedBusinessImpactVi]
+          : [expectedGuardLabelVi],
+        expectedStateTransitionVi: canonicalSpec?.expectedStateTransitionVi,
+        expectedBusinessImpactVi: canonicalSpec?.expectedBusinessImpactVi,
+        expectedGuardOrErrorCodeVi: expectedGuardLabelVi,
+        expectedStateChangesVi: canonicalSpec
+          ? [canonicalSpec.expectedStateTransitionVi]
+          : [expectedGuardLabelVi],
+        expectedNonMutationsVi: canonicalSpec?.expectedNonMutationsVi ?? [
+          "Bảo toàn bất biến rawAttendanceFacts; không ảnh hưởng dữ liệu Đổi ca, Hủy ĐK ca và Nghỉ phép",
+        ],
+        verificationScopeBoundaryVi: canonicalSpec?.verificationScopeBoundaryVi,
+        knownOpenIssuesOrContractNotesVi:
+          canonicalSpec?.knownOpenIssuesOrContractNotesVi ?? null,
+      },
+      dependencyPlan: depPlan,
+      dependencyGroupId: depPlan.dependencyGroupId,
+    };
   });
 
-  // Helper live status labels
-  const swStatusVi = (id: string) => {
-    const s = store.state.shiftSwaps.find((x) => x.requestId === id)?.status ?? "WAITING_MANAGER";
-    const m: Record<string, string> = {
+  // Live status resolvers for Multi-Domain
+  const resolveLiveStatus = (
+    domain: Exclude<QcDomainKey, "ATTENDANCE">,
+    scenarioId: string,
+    reqId: string
+  ): { code: string; labelVi: string } => {
+    const swMap: Record<string, string> = {
       WAITING_PEER: "Chờ đồng nghiệp",
       WAITING_MANAGER: "Chờ quản lý duyệt",
       APPROVED: "Đã duyệt",
@@ -122,24 +437,14 @@ export function buildCanonical104ScenarioManifests(
       EXPIRED: "Hết hạn",
       INVALIDATED_BY_LEAVE: "Hủy do ca nghỉ phép",
     };
-    return m[s] ?? s;
-  };
-
-  const srcStatusVi = (id: string) => {
-    const s = store.state.srcRequests.find((x) => x.requestId === id)?.status ?? "PENDING";
-    const m: Record<string, string> = {
+    const srcMap: Record<string, string> = {
       PENDING: "Chờ duyệt",
       APPROVED: "Đã duyệt hủy",
       REJECTED: "Từ chối yêu cầu",
       WITHDRAWN: "NV đã thu hồi",
       AUTO_REJECTED: "Tự động đóng",
     };
-    return m[s] ?? s;
-  };
-
-  const lvStatusVi = (id: string) => {
-    const s = store.state.leaveRequests.find((x) => x.requestId === id)?.status ?? "PENDING";
-    const m: Record<string, string> = {
+    const lvMap: Record<string, string> = {
       DRAFT: "Nháp",
       PENDING: "Chờ duyệt",
       APPROVED: "Đã duyệt",
@@ -147,1052 +452,267 @@ export function buildCanonical104ScenarioManifests(
       CANCELLED: "Đã hủy",
       AUTO_REJECTED: "Tự động đóng",
     };
-    return m[s] ?? s;
-  };
-
-  const lvcStatusVi = (id: string) => {
-    const s =
-      store.state.leaveCancelRequests.find((x) => x.cancelRequestId === id)?.status ??
-      "PENDING";
-    const m: Record<string, string> = {
+    const lvcMap: Record<string, string> = {
       PENDING: "Chờ duyệt",
       APPROVED: "Đã duyệt hủy phép",
       REJECTED: "Từ chối hủy phép",
       AUTO_REJECTED: "Tự động đóng",
     };
-    return m[s] ?? s;
+
+    if (domain === "SHIFT_SWAP") {
+      const code =
+        store.state.shiftSwaps.find((x) => x.requestId === reqId)?.status ??
+        "WAITING_MANAGER";
+      return { code, labelVi: swMap[code] ?? code };
+    }
+    if (domain === "SHIFT_REGISTRATION_CANCELLATION") {
+      const code =
+        store.state.srcRequests.find((x) => x.requestId === reqId)?.status ?? "PENDING";
+      return { code, labelVi: srcMap[code] ?? code };
+    }
+    if (domain === "LEAVE_REQUEST") {
+      const code =
+        store.state.leaveRequests.find((x) => x.requestId === reqId)?.status ?? "PENDING";
+      return { code, labelVi: lvMap[code] ?? code };
+    }
+    if (domain === "LEAVE_CANCEL_REQUEST") {
+      if (scenarioId === "LVC-14") {
+        const code =
+          store.state.leaveRequests.find((x) => x.requestId === reqId)?.status ??
+          "PENDING";
+        return { code, labelVi: `Đơn gốc: ${lvMap[code] ?? code}` };
+      }
+      const code =
+        store.state.leaveCancelRequests.find((x) => x.cancelRequestId === reqId)
+          ?.status ?? "PENDING";
+      return { code, labelVi: lvcMap[code] ?? code };
+    }
+
+    // CROSS_DOMAIN compound labels
+    if (scenarioId === "XDOM-01") {
+      const lvCode =
+        store.state.leaveRequests.find((x) => x.requestId === "LV-XDOM-01")?.status ??
+        "PENDING";
+      const swCode =
+        store.state.shiftSwaps.find((x) => x.requestId === "SW-XDOM-01")?.status ??
+        "WAITING_MANAGER";
+      return {
+        code: `${lvCode}|${swCode}`,
+        labelVi: `Nghỉ phép: ${lvMap[lvCode] ?? lvCode} · Đổi ca: ${swMap[swCode] ?? swCode}`,
+      };
+    }
+    if (scenarioId === "XDOM-02") {
+      const swCode =
+        store.state.shiftSwaps.find((x) => x.requestId === "SW-XDOM-02")?.status ??
+        "WAITING_MANAGER";
+      const lvCode =
+        store.state.leaveRequests.find((x) => x.requestId === "LV-XDOM-02")?.status ??
+        "PENDING";
+      return {
+        code: `${swCode}|${lvCode}`,
+        labelVi: `Đổi ca: ${swMap[swCode] ?? swCode} · Nghỉ phép: ${lvMap[lvCode] ?? lvCode}`,
+      };
+    }
+    if (scenarioId === "XDOM-08") {
+      return { code: "RBAC_SCOPE_GUARD", labelVi: "Kiểm chứng phân quyền 4 miền" };
+    }
+    if (scenarioId === "XDOM-05" || scenarioId === "XDOM-06" || scenarioId === "XDOM-09") {
+      const code =
+        store.state.srcRequests.find((x) => x.requestId === reqId)?.status ?? "PENDING";
+      return { code, labelVi: srcMap[code] ?? code };
+    }
+    const lvCode =
+      store.state.leaveRequests.find((x) => x.requestId === reqId)?.status ?? "PENDING";
+    return { code: lvCode, labelVi: lvMap[lvCode] ?? lvCode };
   };
 
-  // 2. Shift Swap SW-01..SW-15
-  const swDefs: Array<{
-    id: string;
-    reqId: string;
-    title: string;
-    obj: string;
-    auth: string[];
-    persona?: string;
-    exec: QcExecutionStatus;
-    pre: string[];
-    out: string[];
-    guards: string[];
-    pendingNote?: string;
-  }> = [
-    {
-      id: "SW-01",
-      reqId: "SW-REQ-001",
-      title: "Yêu cầu đổi ca 1 chiều hợp lệ chờ Quản lý duyệt (vượt cảnh báo Ngân sách giờ công CR-12SEP-01)",
-      obj: "Hiển thị đầy đủ ca nguồn, cặp nhân sự A → B, kỹ năng Thu ngân và cảnh báo ngân sách không chặn.",
-      auth: ["FRS §5.3", "UC_M_05", "CR-12SEP-01"],
-      exec: "EXECUTABLE_HAPPY_PATH",
-      pre: ["Ca đã PUBLISHED", "Người nhận đã đồng ý", "Cùng chi nhánh & đúng kỹ năng Thu ngân"],
-      out: ["Trạng thái đủ điều kiện: Đủ điều kiện", "Cho phép Xem trước & Duyệt / Từ chối"],
-      guards: ["CR-12SEP-01 bỏ qua cảnh báo ngân sách nhưng vẫn kiểm tra nghiêm ngặt Kỹ năng/Chi nhánh/Trùng lịch"],
-    },
-    {
-      id: "SW-02",
-      reqId: "SW-REQ-002",
-      title: "Quản lý phê duyệt yêu cầu đổi ca 1 chiều hợp lệ",
-      obj: "Chuyển quyền sở hữu phân công từ A sang B, giữ nguyên kỹ năng và không có nút Hoàn tác đổi ca.",
-      auth: ["FRS §5.3", "UC_M_05", "WA-01/02"],
-      exec: "EXECUTABLE_HAPPY_PATH",
-      pre: ["SW-2026-002 đang Chờ quản lý duyệt", "Phân công ASG-SW-02 thuộc Lê Minh Tuấn"],
-      out: ["Yêu cầu -> Đã duyệt", "Phân công ASG-SW-02 chuyển sang Phạm Thu Trang (Thu ngân)", "Không có Undo Swap"],
-      guards: ["Ràng buộc previewToken & version"],
-    },
-    {
-      id: "SW-03",
-      reqId: "SW-REQ-003",
-      title: "Quản lý từ chối yêu cầu đổi ca có nhập lý do",
-      obj: "Từ chối đổi ca giữ nguyên phân công ca cho nhân viên A.",
-      auth: ["FRS §5.3", "UC_M_05"],
-      exec: "EXECUTABLE_GUARD_OR_REJECT_PATH",
-      pre: ["SW-2026-003 đang Chờ quản lý duyệt"],
-      out: ["Yêu cầu -> Đã từ chối", "ASG-SW-03 vẫn thuộc Lê Minh Tuấn"],
-      guards: ["Bắt buộc nhập lý do từ chối >= 3 ký tự"],
-    },
-    {
-      id: "SW-04",
-      reqId: "SW-REQ-004",
-      title: "Đối soát bản ghi lịch sử Đổi ca Đã duyệt (chỉ đọc)",
-      obj: "Hiển thị chế độ chỉ đọc, không hiển thị thanh nút quyết định và không có Undo Swap.",
-      auth: ["FRS §5.3"],
-      exec: "EXECUTABLE_READ_ONLY_HISTORICAL",
-      pre: ["SW-2026-004 đã APPROVED"],
-      out: ["Hiển thị lịch sử người duyệt, thời điểm duyệt và chủ sở hữu mới Phạm Thu Trang"],
-      guards: ["Chặn mọi thao tác commit lại (409)"],
-    },
-    {
-      id: "SW-05",
-      reqId: "SW-REQ-005",
-      title: "Đối soát bản ghi lịch sử Đổi ca Đã từ chối (chỉ đọc)",
-      obj: "Hiển thị chế độ chỉ đọc kèm lý do từ chối và giữ nguyên chủ sở hữu gốc.",
-      auth: ["FRS §5.3"],
-      exec: "EXECUTABLE_READ_ONLY_HISTORICAL",
-      pre: ["SW-2026-005 đã REJECTED"],
-      out: ["Phân công gốc vẫn thuộc Lê Minh Tuấn"],
-      guards: ["Chặn mọi thao tác commit lại (409)"],
-    },
-    {
-      id: "SW-06",
-      reqId: "SW-REQ-006",
-      title: "Người nhận ca chưa xác nhận đồng ý (Chờ đồng nghiệp)",
-      obj: "Chặn Quản lý phê duyệt khi peerAccepted = false.",
-      auth: ["FRS §5.3"],
-      exec: "EXECUTABLE_GUARD_OR_REJECT_PATH",
-      pre: ["SW-2026-006 ở trạng thái WAITING_PEER"],
-      out: ["Quản lý chỉ xem trạng thái Chờ đồng nghiệp, không thể bấm Duyệt"],
-      guards: ["SWAP_NOT_ACTIONABLE (409)"],
-    },
-    {
-      id: "SW-07",
-      reqId: "SW-REQ-007",
-      title: "Người nhận ca đã nghỉ việc / ngừng hoạt động (INACTIVE)",
-      obj: "Chặn phê duyệt khi người nhận không còn ở trạng thái ACTIVE.",
-      auth: ["FRS §5.3"],
-      exec: "EXECUTABLE_GUARD_OR_REJECT_PATH",
-      pre: ["Người nhận Vũ Quang Vinh có status = INACTIVE"],
-      out: ["Kết luận: Không đủ điều kiện", "Chặn Duyệt (422), cho phép Từ chối đóng yêu cầu"],
-      guards: ["RECIPIENT_ACTIVE"],
-    },
-    {
-      id: "SW-08",
-      reqId: "SW-REQ-008",
-      title: "Người nhận không có chi nhánh ca nguồn trong danh sách chi nhánh làm việc",
-      obj: "Chặn phê duyệt khi chi nhánh HMK Nguyễn Trãi không thuộc activeWorkingBranchIds của người nhận.",
-      auth: ["FRS §5.3", "CR-12SEP-02"],
-      exec: "EXECUTABLE_GUARD_OR_REJECT_PATH",
-      pre: ["Đỗ Khánh Linh chỉ làm việc tại HMK Cầu Giấy"],
-      out: ["Kết luận: Không đủ điều kiện", "Chặn Duyệt (422)"],
-      guards: ["RECIPIENT_BRANCH"],
-    },
-    {
-      id: "SW-09",
-      reqId: "SW-REQ-009",
-      title: "Người nhận thiếu đúng kỹ năng vị trí chuyển nhượng (Thu ngân vs chỉ có Pha chế)",
-      obj: "Chứng minh kiểm tra theo đúng assignedSkillTagId của ca chuyển nhượng và không có Admin Skill Override.",
-      auth: ["FRS §5.3", "CR-12SEP-01/02"],
-      exec: "EXECUTABLE_GUARD_OR_REJECT_PATH",
-      pre: ["Lê Minh Tuấn có Thu ngân + Pha chế, ca chuyển là Thu ngân; Hoàng Gia Huy chỉ có Pha chế"],
-      out: ["Kết luận: Không đủ điều kiện (thiếu kỹ năng Thu ngân)", "Chặn Duyệt (422)"],
-      guards: ["RECIPIENT_EXACT_SKILL — Zero Admin Skill Override"],
-    },
-    {
-      id: "SW-10",
-      reqId: "SW-REQ-010",
-      title: "Người nhận đang có ca phân công trùng khung giờ",
-      obj: "Chặn phê duyệt đổi ca gây trùng lịch cho người nhận.",
-      auth: ["FRS §5.3"],
-      exec: "EXECUTABLE_GUARD_OR_REJECT_PATH",
-      pre: ["Ngô Bảo Châu đã có ca 10:00-18:00 giao thoa ca 08:00-16:00 ngày 25/11/2026"],
-      out: ["Kết luận: Không đủ điều kiện", "Chặn Duyệt (422)"],
-      guards: ["NO_SCHEDULE_OVERLAP"],
-    },
-    {
-      id: "SW-11",
-      reqId: "SW-REQ-011",
-      title: "Người nhận đang có Đơn nghỉ phép Chờ duyệt / Đã duyệt trùng ca",
-      obj: "Chặn chuyển ca sang nhân sự đang nghỉ phép.",
-      auth: ["FRS §5.3", "HH-783 R2.0"],
-      exec: "EXECUTABLE_GUARD_OR_REJECT_PATH",
-      pre: ["Trịnh Hải Đăng đã có đơn nghỉ phép APPROVED ngày 26/11/2026"],
-      out: ["Kết luận: Không đủ điều kiện", "Chặn Duyệt (422)"],
-      guards: ["NO_CONFLICTING_LEAVE"],
-    },
-    {
-      id: "SW-12",
-      reqId: "SW-REQ-012",
-      title: "Yêu cầu đổi ca quá mốc khóa thời gian (Time Fence)",
-      obj: "Chặn phê duyệt khi đã vượt mốc khóa đổi ca trước giờ vào ca.",
-      auth: ["FRS §5.3"],
-      exec: "EXECUTABLE_GUARD_OR_REJECT_PATH",
-      pre: ["timeFenceSatisfied = false"],
-      out: ["Kết luận: Không đủ điều kiện", "Chặn Duyệt (422)"],
-      guards: ["TIME_FENCE"],
-    },
-    {
-      id: "SW-13",
-      reqId: "SW-REQ-013",
-      title: "Xung đột phiên bản / xử lý đồng thời (Stale Version / Concurrent Commit)",
-      obj: "Chặn ghi đè hoặc chuyển ca hai lần khi phiên bản thay đổi giữa bước Xem trước và Xác nhận.",
-      auth: ["FRS §5.3"],
-      exec: "EXECUTABLE_GUARD_OR_REJECT_PATH",
-      pre: ["SW-2026-013 hợp lệ, phát sinh thay đổi version đồng thời trước khi commit"],
-      out: ["Trả mã lỗi 409 STALE_VERSION_CONFLICT", "Không biến đổi dữ liệu sai lệch"],
-      guards: ["expectedVersion & previewToken"],
-    },
-    {
-      id: "SW-14",
-      reqId: "SW-REQ-014",
-      title: "Chặn tự duyệt (Self-Approval), sai quyền miền (RBAC) và ngoài phạm vi chi nhánh",
-      obj: "CHT không được tự duyệt đơn của chính mình; QL chỉ xem hoặc QL chuyên chấm công bị chặn 403.",
-      auth: ["HH-728 v1.1", "FRS §5.3"],
-      exec: "EXECUTABLE_GUARD_OR_REJECT_PATH",
-      pre: ["Người nhường ca là MGR-CHT-01 (Nguyễn Minh Anh)"],
-      out: ["CHT bị chặn 422 SELF_APPROVAL_FORBIDDEN; Supervisor Cụm có thể duyệt hợp lệ"],
-      guards: ["canApproveShiftSwaps + DataScope + Self-Approval"],
-    },
-    {
-      id: "SW-15",
-      reqId: "SW-REQ-015",
-      title: "Yêu cầu hoán đổi ca hai chiều (A ↔ B) — TWO_WAY_SWAP_CONTRACT_PENDING",
-      obj: " Minh bạch ranh giới hợp đồng: không giả định hoặc bịa logic hoán đổi 2 ca khi chưa có đặc tả backend.",
-      auth: ["FRS §5.3", "LEGACY-06"],
-      exec: "CONTRACT_PENDING",
-      pre: ["swapMode = TWO_WAY_EXCHANGE"],
-      out: ["Hiển thị trạng thái Chưa xác định hợp đồng (TWO_WAY_SWAP_CONTRACT_PENDING)", "Khóa nút Duyệt"],
-      guards: ["TWO_WAY_SWAP_CONTRACT_PENDING (422)"],
-      pendingNote: "Chờ xác nhận hợp đồng dữ liệu backend cho hoán đổi ca đối xứng A ↔ B.",
-    },
-  ];
+  const multiDomainManifests: QcScenarioManifest[] = MULTI_DOMAIN_CATALOG_ENTRIES.map(
+    (entry) => {
+      const personaId = entry.persona ?? "mgr-cht-nt";
+      const persona = findPersonaSummary(personaId);
+      const liveStatus = resolveLiveStatus(entry.domain, entry.id, entry.reqId);
+      const depPlan = store.getScenarioResetDependencyPlan(entry.id);
+      const catLabel = QC_CATEGORY_LABELS_VI[entry.cat];
+      const domainLabel = getDomainTitleVi(entry.domain);
+      const provenance = entry.provenance ?? "FRS_DERIVED_AUTHORITY";
 
-  const swManifests = swDefs.map((d) =>
-    mkManifest({
-      scenarioId: d.id,
-      domain: "SHIFT_SWAP",
-      titleVi: d.title,
-      businessObjectiveVi: d.obj,
-      frsAuthorities: d.auth,
-      requiredPersonaId: d.persona ?? "mgr-cht-nt",
-      targetRoute: `/manager/approvals/shift-swaps/${d.reqId}`,
-      primaryEntityId: d.reqId,
-      defaultStatusLabelVi: swStatusVi(d.reqId),
-      qcExecutionStatus: d.exec,
-      humanBaReviewStatus: "NOT_REVIEWED",
-      preconditionsVi: d.pre,
-      expectedOutcomeVi: d.out,
-      expectedGuardsVi: d.guards,
-      pendingContractNoteVi: d.pendingNote,
-    })
+      return {
+        scenarioId: entry.id,
+        domain: entry.domain,
+        isBaselineR12Scenario: BASELINE_SET.has(entry.id),
+        categoryKey: entry.cat,
+        categoryLabelVi: catLabel,
+        titleVi: entry.title,
+        businessObjectiveVi: entry.obj,
+        frsAuthorities: entry.auth,
+        frsAuthorityRefs: entry.auth.map((clause) => ({
+          packId: entry.packId,
+          clauseRef: clause,
+          ruleSummaryVi: entry.obj,
+          provenance,
+        })),
+        requiredPersonaId: personaId,
+        requiredPersonaLabelVi: persona.labelVi,
+        targetRoute: entry.targetRoute,
+        dedicatedControllerRoute: DEDICATED_QC_CONTROLLER_ROUTES[entry.domain],
+        primaryEntityId: entry.reqId,
+        businessRequestStatusCode: liveStatus.code,
+        businessRequestStatusLabelVi: liveStatus.labelVi,
+        qcExecutionStatus: entry.exec,
+        humanBaReviewStatus: "NOT_REVIEWED",
+        preconditionsVi: entry.pre,
+        expectedOutcomeVi: entry.out,
+        expectedGuardsVi: entry.guards,
+        linkedCrossDomainScenarioIds: entry.linkedXdom ?? [],
+        reviewGuide: {
+          scenarioId: entry.id,
+          titleVi: entry.title,
+          domainLabelVi: domainLabel,
+          categoryLabelVi: catLabel,
+          frsTraceabilitySummaryVi: `${entry.packId} · ${entry.auth.join(" · ")}`,
+          requiredPersonaVi: persona.labelVi,
+          effectiveDataScopeVi: persona.scopeVi,
+          seededPreconditionsVi: entry.pre,
+          recommendedReviewStepsVi: entry.reviewStepsVi ?? [
+            `1. Nhấn "Mở kịch bản" để tự động kích hoạt Persona ${persona.labelVi} và mở màn hình vận hành thực tế (không tự động duyệt hay reset ngầm).`,
+            `2. Quan sát dữ liệu ban đầu, trạng thái đủ điều kiện, thông báo nghiệp vụ tiếng Việt và thực hiện thao tác Xem trước / Xác nhận (hoặc kiểm tra chốt chặn).`,
+            `3. Nhấn "Về kịch bản" trên dải ngữ cảnh QC để đối chiếu Bảng Trạng thái Kỹ thuật, Chốt kiểm chứng sâu và ghi nhận kết luận Human BA Review.`,
+          ],
+          expectedOperationalUiBehaviorVi: entry.out,
+          expectedStateTransitionVi: entry.expectedStateTransitionVi,
+          expectedBusinessImpactVi: entry.expectedBusinessImpactVi,
+          expectedGuardOrErrorCodeVi: entry.expectedCodeVi,
+          expectedStateChangesVi: entry.out,
+          expectedNonMutationsVi: entry.nonMutVi,
+          screenshotChecklistVi: entry.screenshotChecklistVi,
+          verificationScopeBoundaryVi: entry.verificationScopeBoundaryVi,
+          knownOpenIssuesOrContractNotesVi: entry.pendingNote ?? null,
+        },
+        dependencyPlan: depPlan,
+        dependencyGroupId: depPlan.dependencyGroupId,
+        pendingContractNoteVi: entry.pendingNote,
+      };
+    }
   );
 
-  // 3. Shift Registration Cancellation SRC-01..SRC-15
-  const srcDefs: Array<{
-    id: string;
-    reqId: string;
-    title: string;
-    obj: string;
-    auth: string[];
-    exec: QcExecutionStatus;
-    pre: string[];
-    out: string[];
-    guards: string[];
-  }> = [
-    {
-      id: "SRC-01",
-      reqId: "SRC-REQ-001",
-      title: "Yêu cầu hủy đăng ký ca chờ duyệt trên ca PENDING_APPROVAL",
-      obj: "Hiển thị rõ ca chờ phát hành, định mức slot vị trí Thu ngân và thông điệp chỉ hủy đăng ký của nhân viên.",
-      auth: ["FRS §5.1.1", "DOC-RULE-35"],
-      exec: "EXECUTABLE_HAPPY_PATH",
-      pre: ["Ca SH-SRC-01 đang PENDING_APPROVAL", "Slot Thu ngân trống 0/2"],
-      out: ["Sẵn sàng Xem trước & Duyệt hủy / Từ chối"],
-      guards: ["Chỉ hủy đăng ký ca của nhân viên, không hủy ca làm việc"],
-    },
-    {
-      id: "SRC-02",
-      reqId: "SRC-REQ-002",
-      title: "Quản lý duyệt hủy đăng ký ca nhân viên Chính thức — hoàn +1 slot trống",
-      obj: "Chuyển đăng ký sang REJECTED, mở lại +1 slot Thu ngân, giữ nguyên Ca ở PENDING_APPROVAL.",
-      auth: ["DOC-RULE-35", "BR-SRC-01..05"],
-      exec: "EXECUTABLE_HAPPY_PATH",
-      pre: ["Nhân viên Chính thức Lê Minh Tuấn đang giữ 1 slot Thu ngân (trống 0/2)"],
-      out: ["Yêu cầu -> Đã duyệt hủy", "Đăng ký -> REJECTED", "Slot Thu ngân trống 0/2 -> 1/2", "Ca giữ nguyên PENDING_APPROVAL"],
-      guards: ["Không hủy ShiftInstance"],
-    },
-    {
-      id: "SRC-03",
-      reqId: "SRC-REQ-003",
-      title: "Quản lý từ chối yêu cầu hủy đăng ký ca",
-      obj: "Giữ nguyên đăng ký ở trạng thái Chờ xếp lịch (PENDING) và giữ nguyên slot.",
-      auth: ["DOC-RULE-35", "BR-SRC-06"],
-      exec: "EXECUTABLE_GUARD_OR_REJECT_PATH",
-      pre: ["SRC-2026-003 đang Chờ duyệt"],
-      out: ["Yêu cầu -> Từ chối yêu cầu", "Đăng ký REG-SRC-03 vẫn PENDING", "Slot Thu ngân giữ nguyên 0/2"],
-      guards: ["Bắt buộc nhập lý do từ chối"],
-    },
-    {
-      id: "SRC-04",
-      reqId: "SRC-REQ-004",
-      title: "Đối soát lịch sử Đã duyệt hủy (APPROVED — chỉ đọc)",
-      obj: "Hiển thị trạng thái Đã duyệt hủy ở chế độ chỉ đọc.",
-      auth: ["DOC-RULE-35"],
-      exec: "EXECUTABLE_READ_ONLY_HISTORICAL",
-      pre: ["SRC-2026-004 đã APPROVED"],
-      out: ["Hiển thị rõ thời điểm duyệt và trạng thái đăng ký đã hủy"],
-      guards: ["Chặn thao tác lặp lại (409)"],
-    },
-    {
-      id: "SRC-05",
-      reqId: "SRC-REQ-005",
-      title: "Đối soát lịch sử Từ chối yêu cầu (REJECTED — chỉ đọc)",
-      obj: "Phân biệt rõ Quản lý Từ chối yêu cầu với NV đã thu hồi và Tự động đóng.",
-      auth: ["DOC-RULE-35"],
-      exec: "EXECUTABLE_READ_ONLY_HISTORICAL",
-      pre: ["SRC-2026-005 đã REJECTED"],
-      out: ["Đăng ký ca gốc vẫn ở trạng thái PENDING"],
-      guards: ["Chặn thao tác lặp lại (409)"],
-    },
-    {
-      id: "SRC-06",
-      reqId: "SRC-REQ-006",
-      title: "Đối soát trạng thái NV đã thu hồi (WITHDRAWN — chỉ đọc)",
-      obj: "Không bao giờ gộp WITHDRAWN vào REJECTED; đăng ký gốc và slot giữ nguyên.",
-      auth: ["DOC-RULE-35", "VAL-SRC-WD-01..05"],
-      exec: "EXECUTABLE_READ_ONLY_HISTORICAL",
-      pre: ["Nhân viên đã thu hồi lúc 09/11/2026 10:20"],
-      out: ["Nhãn trạng thái: NV đã thu hồi", "Đăng ký REG-SRC-06 giữ nguyên PENDING"],
-      guards: ["Chặn Quản lý duyệt sau khi NV đã thu hồi"],
-    },
-    {
-      id: "SRC-07",
-      reqId: "SRC-REQ-007",
-      title: "Đối soát Tự động đóng (AUTO_REJECTED) khi Ca chuyển sang Phát hành (PUBLISHED)",
-      obj: "Khi ca phát hành, yêu cầu hủy đăng ký treo tự động đóng mà không làm sai lệch bảng phân công.",
-      auth: ["DOC-RULE-35", "BR-SRC-07"],
-      exec: "EXECUTABLE_READ_ONLY_HISTORICAL",
-      pre: ["Ca SH-SRC-07 đã PUBLISHED"],
-      out: ["Nhãn trạng thái: Tự động đóng", "Phân công ASG-SRC-07 giữ nguyên ACTIVE"],
-      guards: ["Không hoàn slot sai lệch, không xóa Assignment"],
-    },
-    {
-      id: "SRC-08",
-      reqId: "SRC-REQ-008",
-      title: "Đối soát Tự động đóng (AUTO_REJECTED) khi Đăng ký đã được duyệt thành Phân công",
-      obj: "Bảo toàn tuyệt đối Assignment đã duyệt khi yêu cầu hủy đăng ký đóng tự động.",
-      auth: ["DOC-RULE-35", "BR-SRC-07"],
-      exec: "EXECUTABLE_READ_ONLY_HISTORICAL",
-      pre: ["REG-SRC-08 đã chuyển thành ASG-SRC-08"],
-      out: ["Nhãn trạng thái: Tự động đóng", "ASG-SRC-08 giữ nguyên ACTIVE"],
-      guards: ["Không tự động rollback Assignment"],
-    },
-    {
-      id: "SRC-09",
-      reqId: "SRC-REQ-009",
-      title: "Duyệt hủy đăng ký của Nhân viên Thử việc (Probation) — KHÔNG tăng slot trống chính thức",
-      obj: "Nhân viên thử việc không chiếm slot chính thức nên duyệt hủy không được cộng thừa availableSlots.",
-      auth: ["FRS §5.1.1", "DOC-RULE-35"],
-      exec: "EXECUTABLE_HAPPY_PATH",
-      pre: ["Bùi Phương Thảo (PROBATION), slot chính thức Thu ngân đang trống 1/2, chờ thử việc = 1"],
-      out: ["Đăng ký -> REJECTED", "Chờ thử việc 1 -> 0", "Slot trống chính thức GIỮ NGUYÊN 1/2"],
-      guards: ["consumedOfficialQuotaSlot === false -> zero availableSlots increment"],
-    },
-    {
-      id: "SRC-10",
-      reqId: "SRC-REQ-010",
-      title: "Cô lập định mức slot theo đúng vị trí kỹ năng trên ca đa kỹ năng",
-      obj: "Hủy đăng ký Pha chế chỉ hoàn +1 slot Pha chế, không làm thay đổi Thu ngân hay Tư vấn bán hàng.",
-      auth: ["FRS §5.1.2", "DOC-RULE-35"],
-      exec: "EXECUTABLE_HAPPY_PATH",
-      pre: ["Ca có Thu ngân (0/2), Pha chế (0/3), Tư vấn (2/3)"],
-      out: ["Pha chế trống 0/3 -> 1/3", "Thu ngân vẫn 0/2, Tư vấn vẫn 2/3"],
-      guards: ["Cô lập tuyệt đối bucket theo requestedSkillTagId"],
-    },
-    {
-      id: "SRC-11",
-      reqId: "SRC-REQ-011",
-      title: "Chặn tự duyệt (Self-Approval), thiếu quyền miền và ngoài phạm vi chi nhánh",
-      obj: "CHT bị chặn tự duyệt yêu cầu hủy đăng ký ca của chính mình; QL chỉ xem / QL chuyên chấm công bị chặn 403.",
-      auth: ["HH-728 v1.1", "DOC-RULE-35"],
-      exec: "EXECUTABLE_GUARD_OR_REJECT_PATH",
-      pre: ["Người gửi là MGR-CHT-01"],
-      out: ["CHT bị chặn 422 SELF_APPROVAL_FORBIDDEN; Supervisor Cụm duyệt hợp lệ"],
-      guards: ["canApproveShiftRegistrationCancellations + Scope + Self-Approval"],
-    },
-    {
-      id: "SRC-12",
-      reqId: "SRC-REQ-012",
-      title: "Xung đột đồng thời: Quản lý bấm duyệt sau khi Nhân viên vừa thu hồi (WITHDRAWN)",
-      obj: "Chặn 409 Conflict và giữ nguyên trạng thái NV đã thu hồi.",
-      auth: ["DOC-RULE-35", "VAL-SRC-WD-04"],
-      exec: "EXECUTABLE_GUARD_OR_REJECT_PATH",
-      pre: ["Quản lý đã mở xem trước v1, Nhân viên thu hồi lên v2 WITHDRAWN"],
-      out: ["Commit của Quản lý bị chặn 409", "Trạng thái giữ nguyên WITHDRAWN, đăng ký vẫn PENDING"],
-      guards: ["Optimistic version & status revalidation"],
-    },
-    {
-      id: "SRC-13",
-      reqId: "SRC-REQ-013",
-      title: "Xung đột đồng thời: Quản lý bấm duyệt sau khi Ca vừa Phát hành (PUBLISHED)",
-      obj: "Hệ thống tự động đóng sang AUTO_REJECTED và chặn commit muộn của Quản lý với mã 409.",
-      auth: ["DOC-RULE-35", "BR-SRC-07"],
-      exec: "EXECUTABLE_GUARD_OR_REJECT_PATH",
-      pre: ["Quản lý mở xem trước v1, Hệ thống phát hành ca -> AUTO_REJECTED v2"],
-      out: ["Commit của Quản lý bị chặn 409", "Trạng thái giữ nguyên AUTO_REJECTED"],
-      guards: ["Shift publishState === PENDING_APPROVAL revalidation"],
-    },
-    {
-      id: "SRC-14",
-      reqId: "SRC-REQ-014",
-      title: "Hủy đăng ký 1 buổi sinh từ Lịch định kỳ (RECURRING_SHIFT)",
-      obj: "Chỉ hủy buổi đăng ký đơn lẻ, bảo toàn metadata chuỗi RECURRING_SHIFT.",
-      auth: ["FRS §5.1.1", "DOC-RULE-35"],
-      exec: "EXECUTABLE_HAPPY_PATH",
-      pre: ["origin = RECURRING_SHIFT (REC-SERIES-2026-Q4-09)"],
-      out: ["Hủy đăng ký ngày 29/11/2026, hoàn +1 slot Thu ngân, giữ nguyên recurringSeriesId"],
-      guards: ["Không xóa hoặc sửa cấu hình chuỗi định kỳ"],
-    },
-    {
-      id: "SRC-15",
-      reqId: "SRC-REQ-015",
-      title: "Chặn gửi trùng yêu cầu đang chờ & cấp Mã yêu cầu mới sau khi Thu hồi",
-      obj: "Mỗi đăng ký chỉ có tối đa 1 yêu cầu PENDING; gửi lại sau WITHDRAWN phải sinh Ticket ID mới.",
-      auth: ["DOC-RULE-35", "VAL-SRC-07"],
-      exec: "EXECUTABLE_GUARD_OR_REJECT_PATH",
-      pre: ["SRC-REQ-015 mang mã mới sau khi đã thu hồi SRC-REQ-015-OLD-WD"],
-      out: ["Gửi trùng khi đang PENDING bị chặn 409 DUPLICATE_PENDING_SRC; thu hồi rồi gửi lại sinh mã mới"],
-      guards: ["Unique active PENDING per registrationId"],
-    },
-  ];
+  return [...attendanceManifests, ...multiDomainManifests];
+}
 
-  const srcManifests = srcDefs.map((d) =>
-    mkManifest({
-      scenarioId: d.id,
-      domain: "SHIFT_REGISTRATION_CANCELLATION",
-      titleVi: d.title,
-      businessObjectiveVi: d.obj,
-      frsAuthorities: d.auth,
-      requiredPersonaId: "mgr-cht-nt",
-      targetRoute: `/manager/approvals/shift-cancellations/${d.reqId}`,
-      primaryEntityId: d.reqId,
-      defaultStatusLabelVi: srcStatusVi(d.reqId),
-      qcExecutionStatus: d.exec,
-      humanBaReviewStatus: "NOT_REVIEWED",
-      preconditionsVi: d.pre,
-      expectedOutcomeVi: d.out,
-      expectedGuardsVi: d.guards,
-    })
+/** Backward-compatible alias preserved for R1.2 / R1.2.1 / R1.2.2 callers */
+export const buildCanonical104ScenarioManifests = buildCanonicalScenarioManifests;
+
+const KNOWN_MULTI_DOMAIN_IDS = new Set<string>(
+  MULTI_DOMAIN_CATALOG_ENTRIES.map((e) => e.id)
+);
+
+/**
+ * FIX-04 Anti-False-Positive Evidence Gate:
+ * Ensures a read-only detail load (without real post-commit state transition,
+ * guard rejection, or terminal write-immutability proof) can NEVER be promoted
+ * to EXECUTABLE_FULL_PATH_PASS, EXPECTED_GUARD_PASS, HISTORICAL_READ_ONLY_PASS,
+ * or CONTRACT_PENDING_GUARD_PASS.
+ */
+export function enforceQcVerificationEvidenceGate(
+  candidate: QcScenarioRunVerificationResult,
+  hasRealTransitionOrGuardProof: boolean
+): QcScenarioRunVerificationResult {
+  const hasDomainProofAssertion = candidate.deepAssertions.some(
+    (a) =>
+      a.passed &&
+      (a.category === "REASON_CODE" ||
+        a.category === "SCOPE_ISOLATION" ||
+        a.category === "MUTATION_GUARD")
   );
+  const hasAtLeastTwoAssertions = candidate.deepAssertions.length >= 2;
 
-  // 4. Leave Request LV-01..LV-24
-  const lvDefs: Array<{
-    id: string;
-    reqId: string;
-    title: string;
-    obj: string;
-    auth: string[];
-    persona?: string;
-    exec: QcExecutionStatus;
-    pre: string[];
-    out: string[];
-    guards: string[];
-    pendingNote?: string;
-  }> = [
-    {
-      id: "LV-01",
-      reqId: "LV-REQ-001",
-      title: "Đơn nghỉ phép năm 1 ca tiêu chuẩn (480/480 = 1.0 ngày) đang Chờ duyệt",
-      obj: "Hiển thị chuẩn R2.0 theo từng ca, giữ chỗ ACTIVE 1.0 ngày và cảnh báo định biên tối thiểu.",
-      auth: ["HH-783 R2.0", "FR-LV-06..09"],
-      exec: "EXECUTABLE_HAPPY_PATH",
-      pre: ["Ca 8h (480 phút), standardLeaveMinutes = 480", "Giữ chỗ ACTIVE = 1.0 ngày"],
-      out: ["Quy đổi 1.0 ngày, trừ thêm dự kiến 1.0 ngày, cảnh báo Effective Min rõ ràng"],
-      guards: ["Không trừ trùng số ngày đã giữ chỗ khi kiểm tra quỹ phép"],
-    },
-    {
-      id: "LV-02",
-      reqId: "LV-REQ-002",
-      title: "Quản lý phê duyệt Đơn nghỉ phép năm 1 ca — chốt trừ phép & gỡ lịch phân công",
-      obj: "Chuyển giữ chỗ ACTIVE -> CONVERTED, trừ 1.0 ngày phép và gỡ phân công ASG-LV-02.",
-      auth: ["HH-783 R2.0", "BR-R2-18..24", "BR-R2-41..44"],
-      exec: "EXECUTABLE_HAPPY_PATH",
-      pre: ["LV-2026-002 đang PENDING, ASG-LV-02 đang ACTIVE"],
-      out: ["Đơn -> APPROVED", "Giữ chỗ -> CONVERTED", "ASG-LV-02 -> REMOVED_BY_LEAVE", "Ghi sổ cái RESERVATION_CONVERT_DEBIT -1.0 ngày"],
-      guards: ["expectedVersion & expectedBucketSignature"],
-    },
-    {
-      id: "LV-03",
-      reqId: "LV-REQ-003",
-      title: "Quản lý từ chối Đơn nghỉ phép năm — giải phóng giữ chỗ & giữ nguyên lịch ca",
-      obj: "Chuyển giữ chỗ ACTIVE -> RELEASED, hoàn trả khả dụng, phân công ca vẫn ACTIVE.",
-      auth: ["HH-783 R2.0", "BR-R2-22"],
-      exec: "EXECUTABLE_GUARD_OR_REJECT_PATH",
-      pre: ["LV-2026-003 đang PENDING với giữ chỗ 1.0 ngày"],
-      out: ["Đơn -> REJECTED", "Giữ chỗ -> RELEASED", "Trừ phép = 0.0 ngày", "ASG-LV-03 giữ nguyên ACTIVE"],
-      guards: ["Bắt buộc nhập lý do từ chối"],
-    },
-    {
-      id: "LV-04",
-      reqId: "LV-REQ-004",
-      title: "Đơn nghỉ phép năm ca ngắn 4h (240/480 = 0.5 ngày)",
-      obj: "Quy đổi chính xác 0.5 ngày theo tỷ lệ cố định (500/1000) không sai số dấu phẩy động.",
-      auth: ["HH-783 R2.0", "BR-R2-05..10"],
-      exec: "EXECUTABLE_HAPPY_PATH",
-      pre: ["Ca 240 phút / cấu hình 480 phút"],
-      out: ["Quy đổi = 0.5 ngày", "Duyệt chốt trừ 0.5 ngày và gỡ phân công ca ngắn"],
-      guards: ["0 <= ShiftConvertedDays <= 1.0"],
-    },
-    {
-      id: "LV-05",
-      reqId: "LV-REQ-005",
-      title: "Quản lý phê duyệt Đơn nghỉ không lương (UNPAID) — 0 ngày phép năm & gỡ ca",
-      obj: "Không giữ chỗ, không trừ phép năm, ghi nhận thống kê phút/ca không lương và gỡ phân công.",
-      auth: ["HH-783 R2.0", "BR-R2-30..35"],
-      exec: "EXECUTABLE_HAPPY_PATH",
-      pre: ["leaveType = UNPAID, 480 phút"],
-      out: ["Trừ phép năm = 0.0 ngày", "Tăng thống kê phút/ca không lương", "ASG-LV-05 -> REMOVED_BY_LEAVE"],
-      guards: ["Không bịa ngày quy đổi trừ lương (OPEN-BA-08)"],
-    },
-    {
-      id: "LV-06",
-      reqId: "LV-REQ-006",
-      title: "Quản lý từ chối Đơn nghỉ không lương (UNPAID)",
-      obj: "Từ chối đơn UNPAID giữ nguyên lịch phân công và không biến động thống kê.",
-      auth: ["HH-783 R2.0", "BR-R2-30..35"],
-      exec: "EXECUTABLE_GUARD_OR_REJECT_PATH",
-      pre: ["LV-2026-006 UNPAID đang PENDING"],
-      out: ["Đơn -> REJECTED", "ASG-LV-06 giữ nguyên ACTIVE"],
-      guards: ["Bắt buộc nhập lý do từ chối"],
-    },
-    {
-      id: "LV-07",
-      reqId: "LV-REQ-007",
-      title: "Chặn duyệt khi không đủ số dư quỹ phép năm (allowNegativeBalance = false)",
-      obj: "Nhân viên chỉ còn 0.5 ngày phép khả dụng nhưng xin nghỉ 1.0 ngày khi chính sách cấm âm phép.",
-      auth: ["HH-783 R2.0", "BR-R2-19..21"],
-      exec: "EXECUTABLE_GUARD_OR_REJECT_PATH",
-      pre: ["Phan Thanh Sơn còn 0.5 ngày, xin nghỉ ca 1.0 ngày, allowNegativeBalance = false"],
-      out: ["Chặn Duyệt với mã 422 ANNUAL_LEAVE_BALANCE", "Cho phép Từ chối đơn"],
-      guards: ["Tôn trọng cờ chính sách allowNegativeBalance"],
-    },
-    {
-      id: "LV-08",
-      reqId: "LV-REQ-008",
-      title: "Thiếu cấu hình standardLeaveMinutes cho ca — CHẶN quy đổi & tuyệt đối không fallback 480",
-      obj: "Khi LeavePolicyVersion × globalShiftId chưa có standardLeaveMinutes, hệ thống báo lỗi cấu hình rõ ràng.",
-      auth: ["HH-783 R2.0", "BR-R2-06"],
-      exec: "EXECUTABLE_GUARD_OR_REJECT_PATH",
-      pre: ["GS-UNCONFIGURED có standardLeaveMinutes = null"],
-      out: ["Chặn quy đổi & chặn Duyệt (422 MISSING_SHIFT_CONVERSION_CONFIG)", "Không chia ngầm 480"],
-      guards: ["Zero silent 480 fallback"],
-    },
-    {
-      id: "LV-09",
-      reqId: "LV-REQ-009",
-      title: "Ca dài 13h (780 phút / cấu hình 780 phút = 1.0 ngày)",
-      obj: "Chứng minh ca 13h dùng đúng standardLeaveMinutes = 780 ra 1.0 ngày (không bị tính sai 780/480 = 1.625).",
-      auth: ["HH-783 R2.0", "BR-R2-07"],
-      exec: "EXECUTABLE_HAPPY_PATH",
-      pre: ["GS-LONG-13H: leaveMinutes = 780, standardLeaveMinutes = 780"],
-      out: ["Quy đổi đúng 1.0 ngày phép, duyệt thành công"],
-      guards: ["0 <= ShiftConvertedDays <= 1.0"],
-    },
-    {
-      id: "LV-10",
-      reqId: "LV-REQ-010",
-      title: "Hai ca ngắn 0.5 ngày trong cùng Ngày công (0.5 đã duyệt + 0.5 chờ duyệt = 1.0 ngày)",
-      obj: "Quy đổi & làm tròn từng ca trước rồi mới cộng vào AnnualDailyBucket của ngày công.",
-      auth: ["HH-783 R2.0", "BR-R2-11..15"],
-      exec: "EXECUTABLE_HAPPY_PATH",
-      pre: ["Ngày 27/11/2026 đã có Ca sáng 0.5 ngày APPROVED; Ca chiều 0.5 ngày đang PENDING"],
-      out: ["ApprovedDebit tăng từ 0.5 -> 1.0 ngày (AdditionalAnnualDebit = 0.5 ngày)"],
-      guards: ["Không cộng gộp phút liên ca trước khi quy đổi"],
-    },
-    {
-      id: "LV-11",
-      reqId: "LV-REQ-011",
-      title: "Hai ca 1.0 ngày cùng Ngày công — Ca thứ 2 có AdditionalAnnualDebit = 0 nhưng VẪN gỡ ca & hủy Đổi ca treo",
-      obj: "Kiểm chứng quy tắc cốt lõi AnnualDailyBucket: đạt trần 1.0 ngày/ngày công không chặn duyệt ca thứ 2 và vẫn dọn lịch.",
-      auth: ["HH-783 R2.0", "BR-R2-16..17", "BR-R2-41..44"],
-      exec: "EXECUTABLE_HAPPY_PATH",
-      pre: ["Ngày 28/11 đã có Ca sáng 1.0 ngày APPROVED; Ca tối 1.0 ngày PENDING + có SW-2026-LV11 đang chờ"],
-      out: ["AdditionalAnnualDebit = 0.0 ngày", "Đơn vẫn APPROVED", "ASG-LV-11B -> REMOVED_BY_LEAVE", "SW-2026-LV11 -> INVALIDATED_BY_LEAVE"],
-      guards: ["Trần MIN(1.0, SUM) + bắt buộc thực thi Roster & Swap cleanup"],
-    },
-    {
-      id: "LV-12",
-      reqId: "LV-REQ-012",
-      title: "Kết hợp Nghỉ phép năm (1.0 ngày đã duyệt) + Nghỉ không lương cùng Ngày công",
-      obj: "Đơn UNPAID vẫn được duyệt bình thường khi AnnualDailyBucket đã đầy 1.0 ngày.",
-      auth: ["HH-783 R2.0", "BR-R2-30..35"],
-      exec: "EXECUTABLE_HAPPY_PATH",
-      pre: ["Ngày 29/11 đã có 1.0 ngày phép năm APPROVED; Ca tối xin nghỉ UNPAID 240 phút"],
-      out: ["Duyệt UNPAID thành công, trừ thêm 0.0 ngày phép năm, gỡ ASG-LV-12B"],
-      guards: ["UNPAID độc lập với trần AnnualDailyBucket"],
-    },
-    {
-      id: "LV-13",
-      reqId: "LV-REQ-013",
-      title: "Ca đêm qua ngày 22:00 → 06:00+1 gắn duy nhất 1 ShiftInstance & 1 Ngày công bắt đầu ca",
-      obj: "Không tách ca qua đêm thành 2 ngày hoặc 2 đơn nghỉ.",
-      auth: ["HH-783 R2.0", "BR-R2-03..04"],
-      exec: "EXECUTABLE_HAPPY_PATH",
-      pre: ["SH-LV-13: 22:00 ngày 30/11 đến 06:00 ngày 01/12, neo BusinessWorkDate = 30/11/2026"],
-      out: ["Tính trọn 1.0 ngày vào AnnualDailyBucket của ngày 30/11/2026; ngày 01/12/2026 = 0.0 ngày"],
-      guards: ["Anchor strictly to Shift Start BusinessWorkDate"],
-    },
-    {
-      id: "LV-14",
-      reqId: "LV-REQ-014",
-      title: "Chặn đơn nghỉ phép trùng trên cùng Nhân viên × Ca làm việc",
-      obj: "Không cho phép 2 đơn hiệu lực cùng tồn tại trên 1 ShiftInstance của cùng nhân viên.",
-      auth: ["HH-783 R2.0", "BR-R2-36"],
-      exec: "EXECUTABLE_GUARD_OR_REJECT_PATH",
-      pre: ["SH-LV-14 đã có LV-2026-014A APPROVED"],
-      out: ["Chặn Duyệt LV-2026-014B với mã 422 NO_DUPLICATE_EMPLOYEE_SHIFT"],
-      guards: ["Unique active Leave per Employee × ShiftInstance"],
-    },
-    {
-      id: "LV-15",
-      reqId: "LV-REQ-015",
-      title: "Chặn đơn nghỉ trên ca bị giao thoa khung giờ với đơn nghỉ hiệu lực khác",
-      obj: "Phát hiện giao thoa thời gian thực [08:00-16:00] với [12:00-20:00].",
-      auth: ["HH-783 R2.0", "BR-R2-37"],
-      exec: "EXECUTABLE_GUARD_OR_REJECT_PATH",
-      pre: ["Phạm Thu Trang đã có đơn APPROVED ca 08:00-16:00 ngày 16/11"],
-      out: ["Chặn Duyệt ca 12:00-20:00 với mã 422 NO_OVERLAPPING_SHIFT_LEAVE"],
-      guards: ["Overlap time-interval validation"],
-    },
-    {
-      id: "LV-16",
-      reqId: "LV-REQ-016",
-      title: "Bản ghi lịch sử Nghỉ phép gộp nhiều ngày/ca trước R2.0 (WA-09 — Chỉ đọc)",
-      obj: "Bảo toàn snapshot lịch sử 2.5 ngày (3 ca) ở chế độ chỉ đọc, không tính lại hồi tố theo R2.0.",
-      auth: ["HH-783 R2.0", "LEGACY-03", "LEGACY-05", "WA-09"],
-      exec: "EXECUTABLE_READ_ONLY_HISTORICAL",
-      pre: ["isLegacyHistoricalMultiShift = true (02/11 - 04/11/2026)"],
-      out: ["Hiển thị bảng dòng ca lịch sử chỉ đọc, ẩn thanh nút quyết định"],
-      guards: ["LEGACY_OR_LINKED_READ_ONLY (422)"],
-    },
-    {
-      id: "LV-17",
-      reqId: "LV-REQ-017",
-      title: "Đối soát bản ghi lịch sử Nghỉ không lương Đã duyệt (WA-07 — Chỉ đọc)",
-      obj: "Hiển thị rõ thông điệp không sử dụng quỹ phép năm ở chế độ chỉ đọc.",
-      auth: ["HH-783 R2.0", "WA-07"],
-      exec: "EXECUTABLE_READ_ONLY_HISTORICAL",
-      pre: ["LV-2026-017 UNPAID đã APPROVED"],
-      out: ["Hiển thị chỉ đọc, trừ phép năm = 0.0 ngày"],
-      guards: ["LEAVE_NOT_PENDING (409)"],
-    },
-    {
-      id: "LV-18",
-      reqId: "LV-REQ-018",
-      title: "Chặn toàn bộ thao tác Duyệt / Từ chối khi Kỳ công đã khóa sổ (LOCKED)",
-      obj: "Đơn nghỉ thuộc Kỳ công T10/2026 đã khóa bị chặn tuyệt đối.",
-      auth: ["FRS §5.12", "HH-783 R2.0"],
-      exec: "EXECUTABLE_GUARD_OR_REJECT_PATH",
-      pre: ["PP-2026-10 có status = LOCKED"],
-      out: ["Ẩn/khóa thao tác trên UI và chặn API với mã 422 PAYROLL_PERIOD_LOCKED"],
-      guards: ["PayrollPeriodStatus === OPEN"],
-    },
-    {
-      id: "LV-19",
-      reqId: "LV-REQ-019",
-      title: "Chặn Quản lý tự phê duyệt / từ chối Đơn nghỉ phép của chính mình",
-      obj: "CHT Nguyễn Minh Anh bị chặn xử lý đơn của chính mình; cấp trên (Supervisor Cụm) xử lý được.",
-      auth: ["HH-728 v1.1", "HH-783 R2.0"],
-      exec: "EXECUTABLE_GUARD_OR_REJECT_PATH",
-      pre: ["employeeId = MGR-CHT-01"],
-      out: ["CHT bị chặn 422 SELF_APPROVAL_FORBIDDEN; Supervisor Cụm duyệt hợp lệ"],
-      guards: ["actor.employeeId !== request.employeeId"],
-    },
-    {
-      id: "LV-20",
-      reqId: "LV-REQ-020",
-      title: "Kiểm soát Phạm vi chi nhánh (Data Scope) & Quyền LEAVE_REQUEST_APPROVE",
-      obj: "Đơn tại HMK Hà Đông không hiển thị với CHT Nguyễn Trãi/Cầu Giấy (chặn 403), hiển thị & duyệt được bởi Supervisor Cụm.",
-      auth: ["HH-728 v1.1", "HH-783 R2.0"],
-      persona: "mgr-sup-hn",
-      exec: "EXECUTABLE_GUARD_OR_REJECT_PATH",
-      pre: ["Chi nhánh HMK Hà Đông (br-hd)"],
-      out: ["CHT br-nt/br-cg bị chặn 403 OUT_OF_DATA_SCOPE; QL chuyên chấm công bị chặn 403 FORBIDDEN_LEAVE_APPROVE; Supervisor Cụm duyệt hợp lệ"],
-      guards: ["canApproveLeaveRequests + allowedBranchIds"],
-    },
-    {
-      id: "LV-21",
-      reqId: "LV-REQ-021",
-      title: "Chặn xung đột phiên bản / chữ ký AnnualDailyBucket cũ (Concurrent Commit)",
-      obj: "Không cho phép trừ phép hai lần khi trạng thái đơn hoặc bucket ngày thay đổi đồng thời.",
-      auth: ["HH-783 R2.0"],
-      exec: "EXECUTABLE_GUARD_OR_REJECT_PATH",
-      pre: ["Tạo bản xem trước v1, phiên bản/bucket thay đổi trước khi commit"],
-      out: ["Trả 409 STALE_VERSION_CONFLICT / STALE_DAILY_BUCKET_CONFLICT, bảo toàn số dư"],
-      guards: ["expectedVersion + expectedBucketSignature"],
-    },
-    {
-      id: "LV-22",
-      reqId: "LV-REQ-022",
-      title: "Duyệt nghỉ phép chỉ đóng Đổi ca treo trên đúng ca nghỉ, giữ nguyên Đổi ca ca khác cùng ngày",
-      obj: "Cô lập tác động lịch ca chính xác tới từng ShiftInstance.",
-      auth: ["HH-783 R2.0", "BR-R2-43..44"],
-      exec: "EXECUTABLE_HAPPY_PATH",
-      pre: ["Ngày 14/11: Ca sáng có SW-2026-LV22A chờ duyệt; Ca chiều có SW-2026-LV22B chờ duyệt"],
-      out: ["Duyệt nghỉ Ca sáng -> SW-2026-LV22A chuyển sang INVALIDATED_BY_LEAVE; SW-2026-LV22B giữ nguyên WAITING_MANAGER"],
-      guards: ["Invalidation scoped strictly to affected shiftInstanceId"],
-    },
-    {
-      id: "LV-23",
-      reqId: "LV-REQ-023",
-      title: "Bản ghi liên kết Nghỉ khẩn cấp / Thiếu chấm cả hai cũ (WA-06) — điều hướng sang Duyệt Ticket (SC-09)",
-      obj: "Theo DOC-RULE-42 không tạo loại nghỉ khẩn cấp thứ 3; hiển thị chỉ đọc và dẫn thẳng sang Ticket chấm công chuẩn.",
-      auth: ["DOC-RULE-42", "HH-783 R2.0", "LEGACY-02", "WA-06"],
-      exec: "EXECUTABLE_READ_ONLY_HISTORICAL",
-      pre: ["linkedAttendanceTicketId = TK-MGR-009 (SC-09)"],
-      out: ["Chặn duyệt tại module Nghỉ phép; cung cấp nút mở trực tiếp Ticket SC-09"],
-      guards: ["Zero duplicate actionable request across Leave & Attendance"],
-    },
-    {
-      id: "LV-24",
-      reqId: "LV-REQ-024",
-      title: "Dùng chung trần AnnualDailyBucket <= 1.0 ngày giữa Ticket Thiếu chấm cả hai (0.5 ngày) & Đơn nghỉ phép năm",
-      obj: "Ngày công đã có 0.5 ngày phép từ Missing Both thì duyệt thêm ca 1.0 ngày chỉ trừ thêm tối đa 0.5 ngày.",
-      auth: ["HH-783 R2.0", "DOC-RULE-42", "OPEN-BA-05"],
-      exec: "EXECUTABLE_HAPPY_PATH",
-      pre: ["Ngày 10/11 đã có nguồn MISSING_BOTH_ANNUAL_LEAVE = 0.5 ngày; LV-2026-024 xin nghỉ ca 1.0 ngày"],
-      out: ["ApprovedDebit tăng từ 0.5 -> 1.0 ngày (AdditionalAnnualDebit = 0.5 ngày)"],
-      guards: ["Combined AnnualDailyBucket cap <= 1.0 day"],
-      pendingNote: "Đồng bộ runtime thực giữa Attendance Engine và Leave Engine được theo dõi tại OPEN-BA-05 (CONTRACT_PENDING).",
-    },
-  ];
-
-  const lvManifests = lvDefs.map((d) =>
-    mkManifest({
-      scenarioId: d.id,
-      domain: "LEAVE_REQUEST",
-      titleVi: d.title,
-      businessObjectiveVi: d.obj,
-      frsAuthorities: d.auth,
-      requiredPersonaId: d.persona ?? "mgr-cht-nt",
-      targetRoute: `/manager/approvals/leaves/${d.reqId}`,
-      primaryEntityId: d.reqId,
-      defaultStatusLabelVi: lvStatusVi(d.reqId),
-      qcExecutionStatus: d.exec,
-      humanBaReviewStatus: "NOT_REVIEWED",
-      preconditionsVi: d.pre,
-      expectedOutcomeVi: d.out,
-      expectedGuardsVi: d.guards,
-      pendingContractNoteVi: d.pendingNote,
-    })
-  );
-
-  // 5. Leave Cancellation LVC-01..LVC-12
-  const lvcDefs: Array<{
-    id: string;
-    reqId: string;
-    title: string;
-    obj: string;
-    auth: string[];
-    persona?: string;
-    exec: QcExecutionStatus;
-    pre: string[];
-    out: string[];
-    guards: string[];
-    pendingNote?: string;
-  }> = [
-    {
-      id: "LVC-01",
-      reqId: "LVC-REQ-001",
-      title: "Đơn hủy nghỉ phép đang Chờ duyệt — đơn nghỉ gốc vẫn còn hiệu lực & chưa hoàn phép sớm",
-      obj: "Hiển thị rõ đơn gốc APPROVED, dự kiến hoàn +1.0 ngày và cảnh báo không tự khôi phục lịch ca.",
-      auth: ["FR-LV-11", "BR-R2-25..29"],
-      exec: "EXECUTABLE_HAPPY_PATH",
-      pre: ["LVC-2026-001 đang PENDING, đơn gốc LV-2026-C01 vẫn APPROVED"],
-      out: ["Chưa hoàn phép khi còn PENDING", "Sẵn sàng Xem trước & Duyệt hủy / Từ chối"],
-      guards: ["Zero premature refund while PENDING"],
-    },
-    {
-      id: "LVC-02",
-      reqId: "LVC-REQ-002",
-      title: "Quản lý phê duyệt Đơn hủy nghỉ phép năm (1.0 → 0.0 ngày) — hoàn +1.0 ngày LEAVE_CANCEL_REVERSE",
-      obj: "Đơn nghỉ gốc chuyển sang CANCELLED, ghi bút toán LEAVE_CANCEL_REVERSE +1.0 ngày, không tự xếp lại ca.",
-      auth: ["FR-LV-11", "BR-R2-27..29", "BR-R2-45"],
-      exec: "EXECUTABLE_HAPPY_PATH",
-      pre: ["Ngày 21/11 chỉ có 1 đơn nghỉ 1.0 ngày"],
-      out: ["ActualReversal = +1.0 ngày", "LV-2026-C02 -> CANCELLED", "ASG-LVC-02 giữ nguyên REMOVED_BY_LEAVE (không tự khôi phục)"],
-      guards: ["Strict No Auto-Restore"],
-    },
-    {
-      id: "LVC-03",
-      reqId: "LVC-REQ-003",
-      title: "Duyệt hủy nghỉ phép khi cùng Ngày công vẫn còn nguồn phép 1.0 ngày khác (1.0 → 1.0, hoàn 0.0 ngày)",
-      obj: "Chống hoàn thừa quỹ phép: tính lại AnnualDailyBucket từ các nguồn còn hiệu lực (1.0 - 1.0 = 0.0).",
-      auth: ["HH-783 R2.0", "FR-LV-11", "BR-R2-28"],
-      exec: "EXECUTABLE_HAPPY_PATH",
-      pre: ["Ngày 22/11 có Ca sáng 1.0 ngày APPROVED và Ca chiều 1.0 ngày APPROVED; xin hủy Ca chiều"],
-      out: ["Cho phép duyệt hủy Ca chiều", "ActualReversal = 0.0 ngày (không hoàn thừa 1.0 ngày)"],
-      guards: ["Daily bucket recomputation before refund"],
-    },
-    {
-      id: "LVC-04",
-      reqId: "LVC-REQ-004",
-      title: "Quản lý từ chối Đơn hủy nghỉ phép — giữ nguyên đơn nghỉ gốc Đã duyệt",
-      obj: "Từ chối đơn hủy không làm thay đổi trạng thái đơn nghỉ gốc và số dư quỹ phép.",
-      auth: ["FR-LV-11"],
-      exec: "EXECUTABLE_GUARD_OR_REJECT_PATH",
-      pre: ["LVC-2026-004 đang PENDING"],
-      out: ["LVC-2026-004 -> REJECTED", "LV-2026-C04 giữ nguyên APPROVED", "Hoàn phép = 0.0 ngày"],
-      guards: ["Bắt buộc nhập lý do từ chối"],
-    },
-    {
-      id: "LVC-05",
-      reqId: "LVC-REQ-005",
-      title: "Duyệt hủy cho Đơn nghỉ không lương (UNPAID) — hoàn 0.0 ngày phép năm & không tự xếp lại ca",
-      obj: "Hủy đơn UNPAID giảm thống kê phút/ca không lương, hoàn 0.0 ngày phép năm và giữ nguyên quy tắc không khôi phục ca.",
-      auth: ["FR-LV-11", "BR-R2-34..35", "BR-R2-45"],
-      exec: "EXECUTABLE_HAPPY_PATH",
-      pre: ["Đơn gốc LV-2026-C05 là UNPAID APPROVED"],
-      out: ["ActualReversal = 0.0 ngày phép năm", "LV-2026-C05 -> CANCELLED", "ASG-LVC-05 giữ nguyên REMOVED_BY_LEAVE"],
-      guards: ["Zero Annual Leave refund for UNPAID"],
-    },
-    {
-      id: "LVC-06",
-      reqId: "LVC-REQ-006",
-      title: "Đối soát lịch sử Đơn hủy nghỉ phép Đã duyệt (APPROVED — chỉ đọc)",
-      obj: "Hiển thị chế độ chỉ đọc kèm số ngày đã hoàn và thông báo không tự khôi phục lịch ca.",
-      auth: ["FR-LV-11"],
-      exec: "EXECUTABLE_READ_ONLY_HISTORICAL",
-      pre: ["LVC-2026-006 đã APPROVED"],
-      out: ["Hiển thị chỉ đọc, chặn commit lại (409)"],
-      guards: ["LEAVE_CANCEL_NOT_PENDING"],
-    },
-    {
-      id: "LVC-07",
-      reqId: "LVC-REQ-007",
-      title: "Đối soát lịch sử Đơn hủy nghỉ phép Đã từ chối (REJECTED — chỉ đọc)",
-      obj: "Hiển thị chế độ chỉ đọc kèm lý do từ chối và đơn nghỉ gốc vẫn hiệu lực.",
-      auth: ["FR-LV-11"],
-      exec: "EXECUTABLE_READ_ONLY_HISTORICAL",
-      pre: ["LVC-2026-007 đã REJECTED"],
-      out: ["Đơn gốc LV-2026-C07 vẫn APPROVED"],
-      guards: ["LEAVE_CANCEL_NOT_PENDING"],
-    },
-    {
-      id: "LVC-08",
-      reqId: "LVC-REQ-008",
-      title: "Chặn duyệt / từ chối Đơn hủy nghỉ phép thuộc Kỳ công đã khóa sổ (LOCKED)",
-      obj: "Bảo vệ tính bất biến kỳ lương đã khóa.",
-      auth: ["FR-LV-11", "HH-783 R2.0"],
-      exec: "EXECUTABLE_GUARD_OR_REJECT_PATH",
-      pre: ["Kỳ công T10/2026 LOCKED"],
-      out: ["Chặn tuyệt đối 422 PAYROLL_PERIOD_LOCKED"],
-      guards: ["PayrollPeriodStatus === OPEN"],
-    },
-    {
-      id: "LVC-09",
-      reqId: "LVC-REQ-009",
-      title: "Chặn CHT / Quản lý vận hành duyệt Đơn hủy nghỉ phép cho ngày nghỉ đã qua",
-      obj: "Quản lý cửa hàng/cụm/vùng bị chặn xử lý hủy phép ngày quá khứ.",
-      auth: ["FR-LV-11", "OPEN-BA-06"],
-      exec: "EXECUTABLE_GUARD_OR_REJECT_PATH",
-      pre: ["isPastLeaveDate = true (03/11/2026), actor = CHT Nguyễn Minh Anh"],
-      out: ["Chặn 403 PAST_LEAVE_CANCEL_REQUIRES_HR_ADMIN"],
-      guards: ["canProcessPastLeaveCancellationAsHr === true required for past dates"],
-    },
-    {
-      id: "LVC-10",
-      reqId: "LVC-REQ-010",
-      title: "HR / Admin xử lý Đơn hủy nghỉ phép ngày quá khứ trong kỳ công mở (kèm chú thích OPEN-BA-06)",
-      obj: "Chứng minh phân tách thẩm quyền CHT vs HR/Admin cho ngày nghỉ đã qua khi kỳ công còn mở.",
-      auth: ["FR-LV-11", "OPEN-BA-06"],
-      persona: "mgr-hr-admin",
-      exec: "EXECUTABLE_HAPPY_PATH",
-      pre: ["isPastLeaveDate = true (04/11/2026), Kỳ công T11 OPEN, actor = HR/Admin Bùi Thu Hà"],
-      out: ["CHT bị chặn 403; HR/Admin duyệt hoàn +1.0 ngày hợp lệ và không tự khôi phục lịch ca"],
-      guards: ["OPEN-BA-06 role-mapping authority tracked transparently"],
-      pendingNote: "Mã quyền role HR/Admin ở backend thực đang theo dõi tại OPEN-BA-06 (BUSINESS_AUTHORITY_PENDING).",
-    },
-    {
-      id: "LVC-11",
-      reqId: "LVC-REQ-011",
-      title: "Chặn hoàn phép trùng lặp khi xử lý đồng thời / phiên bản cũ (Concurrent / Stale Approval)",
-      obj: "Đảm bảo mỗi đơn hủy chỉ hoàn phép đúng một lần.",
-      auth: ["FR-LV-11", "HH-783 R2.0"],
-      exec: "EXECUTABLE_GUARD_OR_REJECT_PATH",
-      pre: ["Xem trước v1, phiên bản đơn hủy hoặc đơn gốc tăng trước khi commit"],
-      out: ["Chặn 409 STALE_VERSION_CONFLICT, không phát sinh bút toán LEAVE_CANCEL_REVERSE thứ hai"],
-      guards: ["expectedVersion + expectedTargetLeaveVersion + expectedBucketSignature"],
-    },
-    {
-      id: "LVC-12",
-      reqId: "LVC-REQ-012",
-      title: "Ca nghỉ đã được xếp cho Nhân viên thay thế — duyệt hủy phép KHÔNG đẩy người mới & KHÔNG khôi phục ca cũ",
-      obj: "Kiểm chứng bất biến quan trọng nhất của Hủy nghỉ phép: hoàn phép độc lập hoàn toàn với việc xếp lại lịch làm việc.",
-      auth: ["BR-R2-29", "BR-R2-45", "FR-LV-11"],
-      exec: "EXECUTABLE_HAPPY_PATH",
-      pre: ["SH-LVC-12 đang có ASG-LVC-12-REPL (ACTIVE) thuộc Đinh Tuấn Kiệt"],
-      out: ["Hoàn +1.0 ngày phép cho Lê Minh Tuấn", "Đinh Tuấn Kiệt GIỮ NGUYÊN phân công ACTIVE", "ASG-LVC-12-OLD vẫn REMOVED_BY_LEAVE"],
-      guards: ["Zero displacement, zero assignment auto-restore, zero swap reopen"],
-    },
-  ];
-
-  const lvcManifests = lvcDefs.map((d) =>
-    mkManifest({
-      scenarioId: d.id,
-      domain: "LEAVE_CANCEL_REQUEST",
-      titleVi: d.title,
-      businessObjectiveVi: d.obj,
-      frsAuthorities: d.auth,
-      requiredPersonaId: d.persona ?? "mgr-cht-nt",
-      targetRoute: `/manager/approvals/leave-cancellations/${d.reqId}`,
-      primaryEntityId: d.reqId,
-      defaultStatusLabelVi: lvcStatusVi(d.reqId),
-      qcExecutionStatus: d.exec,
-      humanBaReviewStatus: "NOT_REVIEWED",
-      preconditionsVi: d.pre,
-      expectedOutcomeVi: d.out,
-      expectedGuardsVi: d.guards,
-      pendingContractNoteVi: d.pendingNote,
-    })
-  );
-
-  // 6. Cross-Domain Integration XDOM-01..XDOM-08
-  const xdomManifests: QcScenarioManifest[] = [
-    mkManifest({
-      scenarioId: "XDOM-01",
-      domain: "CROSS_DOMAIN",
-      titleVi: "Đổi ca treo + Nghỉ phép treo cùng ca: Duyệt Nghỉ phép trước → gỡ ca & tự động đóng Đổi ca",
-      businessObjectiveVi: "Chứng minh tính nhất quán trạng thái dùng chung giữa Nghỉ phép và Đổi ca trên cùng ShiftInstance.",
-      frsAuthorities: ["HH-783 R2.0 BR-R2-43", "FRS §5.3"],
-      requiredPersonaId: "mgr-cht-nt",
-      targetRoute: "/manager/approvals/leaves/LV-XDOM-01",
-      primaryEntityId: "LV-XDOM-01",
-      defaultStatusLabelVi: `${lvStatusVi("LV-XDOM-01")} / Đổi ca: ${swStatusVi("SW-XDOM-01")}`,
-      qcExecutionStatus: "EXECUTABLE_HAPPY_PATH",
-      humanBaReviewStatus: "NOT_REVIEWED",
-      dependencyGroupId: "XDOM-GRP-01",
-      preconditionsVi: ["LV-XDOM-01 (PENDING) và SW-XDOM-01 (WAITING_MANAGER) cùng trỏ vào SH-XDOM-01"],
-      expectedOutcomeVi: ["Duyệt LV-XDOM-01 -> ASG-XDOM-01 bị gỡ, SW-XDOM-01 chuyển sang INVALIDATED_BY_LEAVE và không thể duyệt đổi ca tiếp"],
-      expectedGuardsVi: ["Shared store atomic roster & swap invalidation"],
-    }),
-    mkManifest({
-      scenarioId: "XDOM-02",
-      domain: "CROSS_DOMAIN",
-      titleVi: "Đổi ca treo + Nghỉ phép treo cùng ca: Duyệt Đổi ca trước (A → B) → chặn duyệt Nghỉ phép của A",
-      businessObjectiveVi: "Khi ca đã chuyển sang B, A không còn sở hữu phân công nên đơn nghỉ của A trên ca đó bị chặn an toàn.",
-      frsAuthorities: ["FRS §5.3", "HH-783 R2.0"],
-      requiredPersonaId: "mgr-cht-nt",
-      targetRoute: "/manager/approvals/shift-swaps/SW-XDOM-02",
-      primaryEntityId: "SW-XDOM-02",
-      defaultStatusLabelVi: `Đổi ca: ${swStatusVi("SW-XDOM-02")} / Nghỉ phép: ${lvStatusVi("LV-XDOM-02")}`,
-      qcExecutionStatus: "EXECUTABLE_GUARD_OR_REJECT_PATH",
-      humanBaReviewStatus: "NOT_REVIEWED",
-      dependencyGroupId: "XDOM-GRP-02",
-      preconditionsVi: ["SW-XDOM-02 và LV-XDOM-02 cùng gắn ASG-XDOM-02 của Lê Minh Tuấn"],
-      expectedOutcomeVi: ["Duyệt SW-XDOM-02 chuyển ASG-XDOM-02 sang Phạm Thu Trang -> Duyệt LV-XDOM-02 bị chặn 422 ASSIGNMENT_OWNERSHIP (0 trừ phép)"],
-      expectedGuardsVi: ["Assignment ownership revalidation at preview & commit"],
-    }),
-    mkManifest({
-      scenarioId: "XDOM-03",
-      domain: "CROSS_DOMAIN",
-      titleVi: "Duyệt Nghỉ phép Ca 1 cùng ngày KHÔNG làm hỏng Đổi ca hợp lệ ở Ca 2 của cùng nhân viên",
-      businessObjectiveVi: "Cô lập phạm vi vô hiệu hóa Đổi ca đúng theo ShiftInstance thay vì quét cả ngày.",
-      frsAuthorities: ["HH-783 R2.0 BR-R2-44", "FRS §5.3"],
-      requiredPersonaId: "mgr-cht-nt",
-      targetRoute: "/manager/approvals/leaves/LV-XDOM-03",
-      primaryEntityId: "LV-XDOM-03",
-      defaultStatusLabelVi: `Ca 1: ${lvStatusVi("LV-XDOM-03")} / Đổi ca Ca 2: ${swStatusVi("SW-XDOM-03-SAFE")}`,
-      qcExecutionStatus: "EXECUTABLE_HAPPY_PATH",
-      humanBaReviewStatus: "NOT_REVIEWED",
-      dependencyGroupId: "XDOM-GRP-03",
-      preconditionsVi: ["Ngày 03/12: LV-XDOM-03 ở Ca sáng SH-XDOM-03A; SW-XDOM-03-SAFE ở Ca chiều SH-XDOM-03B"],
-      expectedOutcomeVi: ["Duyệt LV-XDOM-03 thành công -> SW-XDOM-03-SAFE vẫn WAITING_MANAGER và duyệt chuyển ca bình thường"],
-      expectedGuardsVi: ["ShiftInstance-level blast-radius isolation"],
-    }),
-    mkManifest({
-      scenarioId: "XDOM-04",
-      domain: "CROSS_DOMAIN",
-      titleVi: "Chuỗi trọn vòng: Duyệt Nghỉ phép (đóng Đổi ca) → Xếp người thay thế → Duyệt Hủy nghỉ phép (không khôi phục ca/đổi ca)",
-      businessObjectiveVi: "Kiểm chứng xuyên suốt 3 miền (Nghỉ phép → Lịch phân công/Đổi ca → Hủy nghỉ phép).",
-      frsAuthorities: ["HH-783 R2.0", "FR-LV-11", "BR-R2-29/45"],
-      requiredPersonaId: "mgr-cht-nt",
-      targetRoute: "/manager/approvals/leaves/LV-XDOM-04",
-      primaryEntityId: "LV-XDOM-04",
-      defaultStatusLabelVi: `Nghỉ phép: ${lvStatusVi("LV-XDOM-04")}`,
-      qcExecutionStatus: "EXECUTABLE_HAPPY_PATH",
-      humanBaReviewStatus: "NOT_REVIEWED",
-      dependencyGroupId: "XDOM-GRP-04",
-      preconditionsVi: ["LV-XDOM-04 + SW-XDOM-04-OLD trên SH-XDOM-04"],
-      expectedOutcomeVi: ["1) Duyệt LV-XDOM-04 đóng SW-XDOM-04-OLD; 2) Xếp người thay thế; 3) Duyệt hủy phép hoàn +1.0 ngày, giữ nguyên người thay thế và giữ đóng SW-XDOM-04-OLD"],
-      expectedGuardsVi: ["End-to-end No Auto-Restore invariant"],
-    }),
-    mkManifest({
-      scenarioId: "XDOM-05",
-      domain: "CROSS_DOMAIN",
-      titleVi: "Hủy đăng ký ca đang Chờ duyệt khi Hệ thống Phát hành Ca (PUBLISHED) → Tự động đóng an toàn",
-      businessObjectiveVi: "Chứng minh chuyển pha vòng đời ca từ PENDING_APPROVAL sang PUBLISHED đóng sạch yêu cầu SRC treo.",
-      frsAuthorities: ["DOC-RULE-35", "FRS §5.1"],
-      requiredPersonaId: "mgr-cht-nt",
-      targetRoute: "/manager/approvals/shift-cancellations/SRC-XDOM-05",
-      primaryEntityId: "SRC-XDOM-05",
-      defaultStatusLabelVi: srcStatusVi("SRC-XDOM-05"),
-      qcExecutionStatus: "EXECUTABLE_GUARD_OR_REJECT_PATH",
-      humanBaReviewStatus: "NOT_REVIEWED",
-      dependencyGroupId: "XDOM-GRP-05",
-      preconditionsVi: ["SRC-XDOM-05 đang PENDING trên ca SH-XDOM-05 (PENDING_APPROVAL)"],
-      expectedOutcomeVi: ["Khi SH-XDOM-05 chuyển sang PUBLISHED -> SRC-XDOM-05 tự động chuyển AUTO_REJECTED và chặn duyệt muộn 409"],
-      expectedGuardsVi: ["Lifecycle boundary between Registration phase & Published phase"],
-    }),
-    mkManifest({
-      scenarioId: "XDOM-06",
-      domain: "CROSS_DOMAIN",
-      titleVi: "Đối chiếu Chính thức vs Thử việc hủy đăng ký trên cùng một Ca đa kỹ năng",
-      businessObjectiveVi: "Chính thức hoàn +1 slot Thu ngân; Thử việc hoàn 0 slot Thu ngân; Pha chế giữ nguyên 0/2.",
-      frsAuthorities: ["FRS §5.1.1", "FRS §5.1.2", "DOC-RULE-35"],
-      requiredPersonaId: "mgr-cht-nt",
-      targetRoute: "/manager/approvals/shift-cancellations/SRC-XDOM-06-OFF",
-      primaryEntityId: "SRC-XDOM-06-OFF",
-      defaultStatusLabelVi: `Chính thức: ${srcStatusVi("SRC-XDOM-06-OFF")} / Thử việc: ${srcStatusVi("SRC-XDOM-06-PROB")}`,
-      qcExecutionStatus: "EXECUTABLE_HAPPY_PATH",
-      humanBaReviewStatus: "NOT_REVIEWED",
-      dependencyGroupId: "XDOM-GRP-06",
-      preconditionsVi: ["SH-XDOM-06 có Thu ngân trống 1/2 (1 chính thức + 1 thử việc), Pha chế trống 0/2"],
-      expectedOutcomeVi: ["Duyệt cả 2 yêu cầu -> Thu ngân trống 2/2 (+1 từ chính thức, +0 từ thử việc), Pha chế giữ nguyên 0/2"],
-      expectedGuardsVi: ["Official vs Probation quota accounting + Skill bucket isolation"],
-    }),
-    mkManifest({
-      scenarioId: "XDOM-07",
-      domain: "CROSS_DOMAIN",
-      titleVi: "Liên thông trần AnnualDailyBucket <= 1.0 ngày giữa Ticket Thiếu chấm cả hai (0.5 ngày) & Đơn nghỉ phép năm",
-      businessObjectiveVi: "Đảm bảo tổng phép năm bị trừ trong một ngày công không bao giờ vượt 1.0 ngày.",
-      frsAuthorities: ["HH-783 R2.0", "DOC-RULE-42", "OPEN-BA-05"],
-      requiredPersonaId: "mgr-cht-nt",
-      targetRoute: "/manager/approvals/leaves/LV-XDOM-07",
-      primaryEntityId: "LV-XDOM-07",
-      defaultStatusLabelVi: lvStatusVi("LV-XDOM-07"),
-      qcExecutionStatus: "EXECUTABLE_HAPPY_PATH",
-      humanBaReviewStatus: "NOT_REVIEWED",
-      dependencyGroupId: "XDOM-GRP-07",
-      preconditionsVi: ["Ngày 07/12 của Phạm Thu Trang đã có 0.5 ngày từ Missing Both Annual Leave"],
-      expectedOutcomeVi: ["Duyệt LV-XDOM-07 (ca 1.0 ngày) chỉ trừ thêm +0.5 ngày (tổng ngày 07/12 = 1.0 ngày)"],
-      expectedGuardsVi: ["AnnualDailyBucket cap across Attendance & Leave"],
-      pendingContractNoteVi: "Cầu nối runtime backend thực giữa Attendance & Leave được ghi nhận CONTRACT_PENDING (OPEN-BA-05).",
-    }),
-    mkManifest({
-      scenarioId: "XDOM-08",
-      domain: "CROSS_DOMAIN",
-      titleVi: "Cô lập Ma trận Phân quyền Liên miền (HH-728) & Phạm vi Dữ liệu Hiệu lực trên cả 4 module",
-      businessObjectiveVi: "Quyền Duyệt Ticket chấm công KHÔNG cấp quyền duyệt Đổi ca / Hủy ĐK ca / Nghỉ phép; CHT Quận 1 bị chặn toàn bộ chi nhánh Hà Nội.",
-      frsAuthorities: ["HH-728 v1.1", "Core FRS v1.4.4.2"],
-      requiredPersonaId: "mgr-ticket-only",
-      targetRoute: "/manager",
-      primaryEntityId: "SW-REQ-001",
-      defaultStatusLabelVi: "Kiểm chứng phân quyền liên miền",
-      qcExecutionStatus: "EXECUTABLE_GUARD_OR_REJECT_PATH",
-      humanBaReviewStatus: "NOT_REVIEWED",
-      dependencyGroupId: "XDOM-GRP-08",
-      preconditionsVi: ["Persona Đặng Quốc Khánh (chỉ có canApproveTickets) & Võ Thị Lan (chỉ có phạm vi Quận 1)"],
-      expectedOutcomeVi: ["Chặn 403 trên mọi thao tác commit trái quyền hoặc ngoài phạm vi với 0 biến đổi dữ liệu"],
-      expectedGuardsVi: ["Domain-isolated permissions + Branch/Cluster/Region scope"],
-    }),
-  ];
-
-  return [
-    ...attendanceManifests,
-    ...swManifests,
-    ...srcManifests,
-    ...lvManifests,
-    ...lvcManifests,
-    ...xdomManifests,
-  ];
+  if (
+    !hasRealTransitionOrGuardProof ||
+    !hasAtLeastTwoAssertions ||
+    (!hasDomainProofAssertion &&
+      candidate.deepAssertions.filter((a) => a.category === "STATE_TRANSITION" && a.passed)
+        .length < 2)
+  ) {
+    return {
+      ...candidate,
+      passed: false,
+      resultClassification: "READ_ONLY_VERIFICATION",
+      summaryVi: `[CHẶN DƯƠNG TÍNH GIẢ QC] Kịch bản ${candidate.scenarioId} chỉ mới đọc dữ liệu chi tiết mà chưa có bằng chứng chuyển trạng thái, chốt chặn hoặc kiểm chứng bất biến ghi đè.`,
+    };
+  }
+  return candidate;
 }
 
 /**
- * Runs an isolated, non-destructive executable check on an isolated store clone
- * (or updates live diff inspector when requested) so BA/QA can verify any scenario in 1 tap.
+ * Executes an isolated, non-destructive verification of a single canonical scenario
+ * with fail-closed dispatch (QC-06), deep guard & zero-mutation assertions (QC-03),
+ * honest contract-pending classification (QC-04), full 4-domain RBAC/scope checks (QC-05),
+ * and full 30-scenario executable Attendance verification (R1.2.3.1 FIX-04).
  */
 export function executeIsolatedQcScenarioVerification(
-  scenarioId: string
+  scenarioId: string,
+  storeRevisionAtRun = 0
 ): QcScenarioRunVerificationResult {
+  const nowVi = formatNowVietnamDisplay();
+  const deepAssertions: QcDeepAssertionResult[] = [];
+  let assertions = 0;
+
+  const assertDeep = (
+    category: QcDeepAssertionResult["category"],
+    labelVi: string,
+    expectedVi: string,
+    actualVi: string,
+    passed: boolean
+  ) => {
+    assertions += 1;
+    deepAssertions.push({
+      assertionId: `${scenarioId}-A${String(assertions).padStart(2, "0")}`,
+      category,
+      labelVi,
+      expectedVi,
+      actualVi,
+      passed,
+    });
+    if (!passed) {
+      throw new Error(
+        `[${scenarioId}] Thất bại kiểm chứng (${labelVi}): kỳ vọng "${expectedVi}", thực tế "${actualVi}".`
+      );
+    }
+  };
+
+  // QC-06: Explicit Fail-Closed Scenario Registry Check (ZERO fallthrough!)
+  const rawAttTicket = scenarioId.startsWith("SC-")
+    ? managerTicketApprovalAdapter
+        .getAllRawTicketsForDemoLauncher()
+        .find((t) => t.scenarioCode === scenarioId)
+    : undefined;
+
+  if (!rawAttTicket && !KNOWN_MULTI_DOMAIN_IDS.has(scenarioId)) {
+    return {
+      scenarioId,
+      passed: false,
+      resultClassification: "INVALID_SCENARIO_ID",
+      executionClass: "ADAPTER_INTEGRATION",
+      evidenceClass: "ADAPTER_INTEGRATION",
+      executedAtDisplay: nowVi,
+      executedBuildId: APP_BUILD_ID,
+      storeRevisionAtRun,
+      summaryVi: `Mã kịch bản "${scenarioId}" không hợp lệ hoặc không tồn tại trong danh mục QC chính tắc (Fail-closed QC-06).`,
+      contractPendingNoticeVi: null,
+      assertionsChecked: 1,
+      deepAssertions: [
+        {
+          assertionId: "INVALID-ID-01",
+          category: "REASON_CODE",
+          labelVi: "Tra cứu mã kịch bản trong danh mục chính tắc",
+          expectedVi: "Mã kịch bản hợp lệ đã đăng ký",
+          actualVi: `Không tìm thấy "${scenarioId}"`,
+          passed: false,
+        },
+      ],
+      diffRows: [],
+    };
+  }
+
   const isoStore = new MultiDomainOperationalStore();
   const swAdapter = new LocalDemoShiftSwapApprovalAdapter(isoStore);
   const srcAdapter = new LocalDemoSrcApprovalAdapter(isoStore);
@@ -1204,83 +724,496 @@ export function executeIsolatedQcScenarioVerification(
   const tkOnly = MANAGER_DEMO_PERSONAS.find((p) => p.id === "mgr-ticket-only")!;
   const outScope = MANAGER_DEMO_PERSONAS.find((p) => p.id === "mgr-out-of-scope")!;
 
-  let assertions = 0;
-  const check = (cond: boolean, msg: string) => {
-    assertions += 1;
-    if (!cond) {
-      throw new Error(`[${scenarioId}] Thất bại kiểm chứng: ${msg}`);
+  const finish = (
+    resultClassification: QcResultClassification,
+    summaryVi: string,
+    diffEntityKey: string,
+    contractPendingNoticeVi: string | null = null,
+    hasRealTransitionOrGuardProof = true,
+    extra?: {
+      simulatedBusinessClockVi?: string;
+      verificationLayers?: QcScenarioRunVerificationResult["verificationLayers"];
+      branchDiffSnapshots?: QcScenarioRunVerificationResult["branchDiffSnapshots"];
     }
-  };
-
-  const nowVi = formatNowVietnamDisplay();
-
-  try {
-    // Attendance SC-01..SC-30
-    if (scenarioId.startsWith("SC-")) {
-      const om = MANAGER_DEMO_PERSONAS.find((p) => p.id === "mgr-om-north")!;
-      const raw = managerTicketApprovalAdapter
-        .getAllRawTicketsForDemoLauncher()
-        .find((t) => t.scenarioCode === scenarioId);
-      check(Boolean(raw), `Tìm thấy kịch bản chấm công ${scenarioId}`);
-      if (scenarioId === "SC-24") {
-        const blocked = managerTicketApprovalAdapter.getManagerTicketDetail(
-          raw!.id,
-          om
-        );
-        check(blocked.ok === false && blocked.httpStatus === 403, "Chặn 403 ngoài phạm vi cho SC-24");
-        const allowedQ1 = managerTicketApprovalAdapter.getManagerTicketDetail(
-          raw!.id,
-          outScope
-        );
-        check(allowedQ1.ok, "CHT Quận 1 đọc được SC-24 trong phạm vi");
-      } else {
-        const bId = raw!.employee.branchId;
-        const actor =
-          bId === "br-hp"
-            ? om
-            : bId === "br-cg" || bId === "br-hd"
-            ? sup
-            : cht;
-        const det = managerTicketApprovalAdapter.getManagerTicketDetail(
-          raw!.id,
-          actor
-        );
-        check(det.ok, "Đọc chi tiết Ticket chấm công hợp lệ trong phạm vi");
-      }
-      return {
+  ): QcScenarioRunVerificationResult =>
+    enforceQcVerificationEvidenceGate(
+      {
         scenarioId,
         passed: true,
-        executionClass: "ADAPTER_INTEGRATION",
+        resultClassification,
+        executionClass:
+          resultClassification === "CONTRACT_PENDING_GUARD_PASS"
+            ? "CONTRACT_PENDING_GUARD"
+            : "ADAPTER_INTEGRATION",
+        evidenceClass:
+          resultClassification === "CONTRACT_PENDING_GUARD_PASS"
+            ? "CONTRACT_PENDING_GUARD"
+            : "ADAPTER_INTEGRATION",
         executedAtDisplay: nowVi,
-        summaryVi: `Kịch bản chấm công ${scenarioId} (${raw!.ticketCode}) hoạt động ổn định, bảo toàn baseline R1.1.1.12.`,
+        executedBuildId: APP_BUILD_ID,
+        storeRevisionAtRun,
+        summaryVi,
+        contractPendingNoticeVi,
         assertionsChecked: assertions,
-        diffRows: [
-          {
-            entityCategoryVi: "Ticket chấm công",
-            fieldLabelVi: `Trạng thái ${raw!.ticketCode}`,
-            beforeValueVi: raw!.status,
-            afterValueVi: raw!.status,
-            changed: false,
-          },
-        ],
+        deepAssertions,
+        diffRows: diffEntityKey ? isoStore.getBeforeAfterDiffRows(diffEntityKey) : [],
+        simulatedBusinessClockVi: extra?.simulatedBusinessClockVi,
+        verificationLayers: extra?.verificationLayers,
+        branchDiffSnapshots: extra?.branchDiffSnapshots,
+      },
+      hasRealTransitionOrGuardProof
+    );
+
+  try {
+    // ------------------------------------------------------------------------
+    // 1. ATTENDANCE BASELINE (SC-01..SC-30) — FIX-04 Real Isolated Execution
+    // ------------------------------------------------------------------------
+    if (rawAttTicket) {
+      const attOut = executeIsolatedAttendanceScenarioVerification({
+        scenarioId,
+        rawAttTicket,
+        assertDeep,
+      });
+      return {
+        ...finish(
+          attOut.resultClassification,
+          attOut.summaryVi,
+          "",
+          null,
+          attOut.executedRealTransitionOrGuardProof
+        ),
+        diffRows: attOut.diffRows,
       };
     }
 
-    // Capture baseline for multi-domain scenario
     isoStore.ensureBaselineCaptured(scenarioId);
 
+    // ------------------------------------------------------------------------
+    // 2. SHIFT SWAP (SW-01..SW-17)
+    // ------------------------------------------------------------------------
     if (scenarioId.startsWith("SW-")) {
       const sw = isoStore.state.shiftSwaps.find((x) => x.scenarioCode === scenarioId)!;
-      check(Boolean(sw), "Tồn tại bản ghi Đổi ca");
       isoStore.ensureBaselineCaptured(sw.requestId);
+      const asgBefore = isoStore.state.assignments.find(
+        (a) => a.assignmentId === sw.sourceAssignmentId
+      )!;
+      const ownerBefore = asgBefore.employeeId;
+      const skillBefore = asgBefore.assignedSkillTagId;
+      const statusBefore = sw.status;
+      const auditLenBefore = sw.auditTrail.length;
 
       if (scenarioId === "SW-01" || scenarioId === "SW-02") {
+        const shiftBefore = isoStore.state.shifts.find(
+          (s) => s.shiftInstanceId === sw.shiftInstanceId
+        )!;
+        const branchBefore = shiftBefore.branchId;
+        const shiftAssignmentCountBefore = isoStore.state.assignments.filter(
+          (a) => a.shiftInstanceId === sw.shiftInstanceId
+        ).length;
+
+        // ---- BRANCH 1 (ISOLATED): APPROVE FLOW + TIME CLOCK + NOTIFICATION ----
+        const detBefore = swAdapter.getShiftSwapDetail(sw.requestId, cht);
+        assertDeep(
+          "STATE_TRANSITION",
+          "Điều kiện đầu vào WAITING_MANAGER, đồng nghiệp đã xác nhận & ca PUBLISHED",
+          "WAITING_MANAGER|peerAccepted=true|PUBLISHED",
+          detBefore.ok
+            ? `${detBefore.data.request.status}|peerAccepted=${detBefore.data.request.peerAccepted}|${detBefore.data.shift.publishState}`
+            : detBefore.code,
+          detBefore.ok &&
+            detBefore.data.request.status === "WAITING_MANAGER" &&
+            detBefore.data.request.peerAccepted &&
+            detBefore.data.shift.publishState === "PUBLISHED"
+        );
+        const simClockDisplay = detBefore.ok
+          ? `${detBefore.data.businessClockDisplayVi} (${detBefore.data.businessClockIso})`
+          : "12/11/2026 09:00";
+
+        const prevApprove = swAdapter.previewShiftSwapDecision(
+          { requestId: sw.requestId, decision: "APPROVE" },
+          cht
+        );
+        assertDeep(
+          "HTTP_STATUS",
+          "[Nhánh Approve] Xem trước phê duyệt đổi ca",
+          "200 OK",
+          prevApprove.ok ? "200 OK" : `${prevApprove.httpStatus} ${prevApprove.code}`,
+          prevApprove.ok
+        );
+        if (prevApprove.ok) {
+          if (scenarioId === "SW-01") {
+            assertDeep(
+              "USER_MESSAGE_VI",
+              "[Nhánh Approve] Hiển thị cảnh báo định mức giờ công không chặn (CR-12SEP-01)",
+              "warningsVi >= 1 (Ngân sách giờ công)",
+              `warningsVi=${prevApprove.data.warningsVi.length}`,
+              prevApprove.data.warningsVi.some((w) =>
+                w.includes("Ngân sách giờ công")
+              )
+            );
+          } else {
+            assertDeep(
+              "USER_MESSAGE_VI",
+              "[Nhánh Approve] Không phát sinh cảnh báo ngân sách thừa trên SW-02",
+              "warningsVi = 0",
+              `warningsVi=${prevApprove.data.warningsVi.length}`,
+              prevApprove.data.warningsVi.length === 0
+            );
+          }
+
+          const comApprove = swAdapter.commitShiftSwapDecision(
+            {
+              requestId: sw.requestId,
+              decision: "APPROVE",
+              expectedVersion: prevApprove.data.expectedVersion,
+              expectedSourceAssignmentId: prevApprove.data.expectedSourceAssignmentId,
+              expectedRecipientEmployeeId: prevApprove.data.expectedRecipientEmployeeId,
+              previewToken: prevApprove.data.previewToken,
+              managerNote: "Phê duyệt kiểm chứng QC cô lập",
+            },
+            cht
+          );
+          assertDeep(
+            "STATE_TRANSITION",
+            "[Nhánh Approve] Trạng thái yêu cầu -> APPROVED",
+            "APPROVED",
+            comApprove.ok ? comApprove.data.request.status : comApprove.code,
+            comApprove.ok && comApprove.data.request.status === "APPROVED"
+          );
+          assertDeep(
+            "STATE_TRANSITION",
+            "[Nhánh Approve] Chuyển chủ sở hữu phân công A -> B",
+            sw.recipientEmployeeId,
+            comApprove.ok ? comApprove.data.sourceAssignment.employeeId : "ERROR",
+            comApprove.ok &&
+              comApprove.data.sourceAssignment.employeeId === sw.recipientEmployeeId
+          );
+          const shiftAssignmentCountAfter = isoStore.state.assignments.filter(
+            (a) => a.shiftInstanceId === sw.shiftInstanceId
+          ).length;
+          assertDeep(
+            "MUTATION_GUARD",
+            "[Nhánh Approve] Giữ nguyên Chi nhánh, Ca, Kỹ năng & không tạo bản ghi phân công trùng",
+            `${branchBefore}|${skillBefore}|count=${shiftAssignmentCountBefore}`,
+            comApprove.ok
+              ? `${comApprove.data.shift.branchId}|${comApprove.data.sourceAssignment.assignedSkillTagId}|count=${shiftAssignmentCountAfter}`
+              : "ERROR",
+            comApprove.ok &&
+              comApprove.data.shift.branchId === branchBefore &&
+              comApprove.data.sourceAssignment.assignedSkillTagId === skillBefore &&
+              shiftAssignmentCountAfter === shiftAssignmentCountBefore
+          );
+          assertDeep(
+            "STATE_TRANSITION",
+            "[SW-F05] Thời điểm duyệt & lịch sử khớp Simulated Business Clock (không lệch wall-clock)",
+            "12/11/2026 09:00",
+            comApprove.ok ? (comApprove.data.request.decidedAtDisplay ?? "NULL") : "ERROR",
+            comApprove.ok &&
+              comApprove.data.request.decidedAtDisplay === "12/11/2026 09:00" &&
+              Boolean(comApprove.data.request.decidedActualExecutedAtDisplay)
+          );
+          const repeatAfterApprove = swAdapter.previewShiftSwapDecision(
+            { requestId: sw.requestId, decision: "APPROVE" },
+            cht
+          );
+          assertDeep(
+            "HTTP_STATUS",
+            "[Nhánh Approve] Trạng thái kết thúc chặn thao tác lặp lại / không có Undo Swap",
+            "409 SWAP_NOT_ACTIONABLE",
+            repeatAfterApprove.ok
+              ? "200 OK"
+              : `${repeatAfterApprove.httpStatus} ${repeatAfterApprove.code}`,
+            !repeatAfterApprove.ok &&
+              repeatAfterApprove.httpStatus === 409 &&
+              repeatAfterApprove.code === "SWAP_NOT_ACTIONABLE"
+          );
+          assertDeep(
+            "CONTRACT_BOUNDARY",
+            "[Notification Honesty] Ghi nhận thông báo A & B ở trạng thái SIMULATED (chưa tích hợp Push production)",
+            "SIMULATED (2 recipients)",
+            comApprove.ok && comApprove.data.request.notificationDeliveryRecord
+              ? `${comApprove.data.request.notificationDeliveryRecord.status} (${comApprove.data.request.notificationDeliveryRecord.recipientIds.length} recipients)`
+              : "MISSING",
+            Boolean(
+              comApprove.ok &&
+                comApprove.data.request.notificationDeliveryRecord?.status === "SIMULATED" &&
+                comApprove.data.request.notificationDeliveryRecord.recipientIds.includes(
+                  sw.requesterEmployeeId
+                ) &&
+                comApprove.data.request.notificationDeliveryRecord.recipientIds.includes(
+                  sw.recipientEmployeeId
+                )
+            )
+          );
+
+          // SW-02: Verify Recipient B can initiate a valid subsequent swap B -> C under current rules
+          if (scenarioId === "SW-02" && comApprove.ok) {
+            const chainReqId = "SW-QC-CHAIN-02";
+            isoStore.state.shiftSwaps.push({
+              ...sw,
+              requestId: chainReqId,
+              requestCode: "SW-2026-002-NEXT",
+              scenarioCode: undefined,
+              status: "WAITING_MANAGER",
+              version: 1,
+              requesterEmployeeId: sw.recipientEmployeeId,
+              recipientEmployeeId: "EMP-REPL-01",
+              peerAccepted: true,
+              peerAcceptedAtDisplay: "12/11/2026 09:30",
+              decidedAtDisplay: null,
+              decidedBusinessClockIso: null,
+              decidedActualExecutedAtDisplay: null,
+              decidedByName: null,
+              decidedByRole: null,
+              managerDecisionNote: null,
+              notificationDeliveryRecord: null,
+              auditTrail: [],
+            });
+            const chainPrev = swAdapter.previewShiftSwapDecision(
+              { requestId: chainReqId, decision: "APPROVE" },
+              cht
+            );
+            assertDeep(
+              "STATE_TRANSITION",
+              "[SW-02 Chainability] Người nhận B đủ điều kiện tạo & duyệt yêu cầu chuyển ca tiếp theo B -> C",
+              "200 OK (ELIGIBLE)",
+              chainPrev.ok ? "200 OK (ELIGIBLE)" : `${chainPrev.httpStatus} ${chainPrev.code}`,
+              chainPrev.ok
+            );
+          }
+        }
+        const approveDiffRows = isoStore.getBeforeAfterDiffRows(sw.requestId);
+
+        // ---- BRANCH 2 (ISOLATED FRESH STORE): REJECT FLOW + WARNING ISOLATION ----
+        const isoRejectStore = new MultiDomainOperationalStore();
+        const swRejectAdapter = new LocalDemoShiftSwapApprovalAdapter(isoRejectStore);
+        const swRej = isoRejectStore.state.shiftSwaps.find(
+          (x) => x.scenarioCode === scenarioId
+        )!;
+        isoRejectStore.ensureBaselineCaptured(swRej.requestId);
+        const prevReject = swRejectAdapter.previewShiftSwapDecision(
+          { requestId: swRej.requestId, decision: "REJECT" },
+          cht
+        );
+        assertDeep(
+          "HTTP_STATUS",
+          "[Nhánh Reject cô lập] Xem trước từ chối đổi ca",
+          "200 OK",
+          prevReject.ok ? "200 OK" : `${prevReject.httpStatus} ${prevReject.code}`,
+          prevReject.ok
+        );
+        if (prevReject.ok) {
+          assertDeep(
+            "USER_MESSAGE_VI",
+            "[SW-F03] Không hiển thị cảnh báo Ngân sách giờ công trong hộp thoại Từ chối",
+            "warningsVi = 0",
+            `warningsVi=${prevReject.data.warningsVi.length}`,
+            prevReject.data.warningsVi.length === 0
+          );
+          const comReject = swRejectAdapter.commitShiftSwapDecision(
+            {
+              requestId: swRej.requestId,
+              decision: "REJECT",
+              expectedVersion: prevReject.data.expectedVersion,
+              expectedSourceAssignmentId: prevReject.data.expectedSourceAssignmentId,
+              expectedRecipientEmployeeId: prevReject.data.expectedRecipientEmployeeId,
+              previewToken: prevReject.data.previewToken,
+              managerNote: "Từ chối kiểm chứng QC cô lập",
+            },
+            cht
+          );
+          assertDeep(
+            "MUTATION_GUARD",
+            "[Nhánh Reject cô lập] Trạng thái REJECTED & phân công vẫn giữ nguyên cho Người nhường A",
+            `REJECTED|${ownerBefore}|${skillBefore}`,
+            comReject.ok
+              ? `${comReject.data.request.status}|${comReject.data.sourceAssignment.employeeId}|${comReject.data.sourceAssignment.assignedSkillTagId}`
+              : comReject.code,
+            comReject.ok &&
+              comReject.data.request.status === "REJECTED" &&
+              comReject.data.sourceAssignment.employeeId === ownerBefore &&
+              comReject.data.sourceAssignment.assignedSkillTagId === skillBefore
+          );
+        }
+        const rejectDiffRows = isoRejectStore.getBeforeAfterDiffRows(swRej.requestId);
+
+        // ---- BRANCH 3 (ISOLATED FRESH STORE): TIME FENCE BOUNDARY & COMMIT REVALIDATION ----
+        const isoTfStore = new MultiDomainOperationalStore();
+        const swTfAdapter = new LocalDemoShiftSwapApprovalAdapter(isoTfStore);
+        const swTf = isoTfStore.state.shiftSwaps.find(
+          (x) => x.scenarioCode === scenarioId
+        )!;
+        const shiftTf = isoTfStore.state.shifts.find(
+          (s) => s.shiftInstanceId === swTf.shiftInstanceId
+        )!;
+        isoTfStore.ensureBaselineCaptured(swTf.requestId);
+        const cutoffBoundaryIso =
+          scenarioId === "SW-01"
+            ? "2026-11-18T04:00:00+07:00"
+            : "2026-11-19T04:00:00+07:00";
+        const postCutoffIso =
+          scenarioId === "SW-01"
+            ? "2026-11-18T04:01:00+07:00"
+            : "2026-11-19T04:01:00+07:00";
+
+        // 3a. Preview at exact boundary (<= cutoff)
+        isoTfStore.setBusinessClockOverrideIso(cutoffBoundaryIso);
+        const boundaryPrev = swTfAdapter.previewShiftSwapDecision(
+          { requestId: swTf.requestId, decision: "APPROVE" },
+          cht
+        );
+        assertDeep(
+          "REASON_CODE",
+          `[SW-F05 Time Fence] Đúng ranh giới mốc khóa (${shiftTf.businessWorkDate} 04:00) vẫn hợp lệ theo policy <= cutoff`,
+          "200 OK",
+          boundaryPrev.ok ? "200 OK" : `${boundaryPrev.httpStatus} ${boundaryPrev.code}`,
+          boundaryPrev.ok
+        );
+
+        // 3b. Eligibility changes after opening detail/preview: clock advances past cutoff BEFORE commit
+        isoTfStore.setBusinessClockOverrideIso(postCutoffIso);
+        const postCutoffCommit = boundaryPrev.ok
+          ? swTfAdapter.commitShiftSwapDecision(
+              {
+                requestId: swTf.requestId,
+                decision: "APPROVE",
+                expectedVersion: boundaryPrev.data.expectedVersion,
+                expectedSourceAssignmentId: boundaryPrev.data.expectedSourceAssignmentId,
+                expectedRecipientEmployeeId: boundaryPrev.data.expectedRecipientEmployeeId,
+                previewToken: boundaryPrev.data.previewToken,
+              },
+              cht
+            )
+          : boundaryPrev;
+        const tfAsgAfter = isoTfStore.state.assignments.find(
+          (a) => a.assignmentId === swTf.sourceAssignmentId
+        )!;
+        assertDeep(
+          "MUTATION_GUARD",
+          "[SW-F05 Time Fence] Revalidate tại Commit khi vượt mốc khóa (+1 phút): chặn 422 SWAP_INELIGIBLE và 0 đột biến phân công",
+          `422 SWAP_INELIGIBLE|${ownerBefore}`,
+          postCutoffCommit.ok
+            ? `200 OK|${tfAsgAfter.employeeId}`
+            : `${postCutoffCommit.httpStatus} ${postCutoffCommit.code}|${tfAsgAfter.employeeId}`,
+          !postCutoffCommit.ok &&
+            postCutoffCommit.httpStatus === 422 &&
+            postCutoffCommit.code === "SWAP_INELIGIBLE" &&
+            tfAsgAfter.employeeId === ownerBefore
+        );
+        const tfDiffRows = isoTfStore.getBeforeAfterDiffRows(swTf.requestId);
+
+        const allRulesPassed = deepAssertions
+          .filter((a) =>
+            ["HTTP_STATUS", "REASON_CODE", "USER_MESSAGE_VI", "CONTRACT_BOUNDARY"].includes(
+              a.category
+            )
+          )
+          .every((a) => a.passed);
+        const allMutationsPassed = deepAssertions
+          .filter((a) =>
+            ["STATE_TRANSITION", "MUTATION_GUARD"].includes(a.category)
+          )
+          .every((a) => a.passed);
+
+        return finish(
+          "EXECUTABLE_FULL_PATH_PASS",
+          `Hoàn tất kiểm chứng cô lập 3 nhánh (Approve, Reject, Time Fence Boundary/Commit) cho ${scenarioId} (${assertions} chốt kiểm tra).`,
+          sw.requestId,
+          null,
+          true,
+          {
+            simulatedBusinessClockVi: simClockDisplay,
+            verificationLayers: {
+              businessRuleVerification: {
+                status: allRulesPassed ? "PASSED" : "FAILED",
+                detailVi:
+                  "Kiểm chứng quy tắc FRS §5.3, CR-12SEP-01 & Time Fence trực tiếp qua Local Demo Adapter cô lập.",
+              },
+              stateMutationVerification: {
+                status: allMutationsPassed ? "PASSED" : "FAILED",
+                detailVi:
+                  "Đối soát đột biến Trước/Sau độc lập cho nhánh Approve, nhánh Reject và chốt chặn sau mốc khóa (không nhiễm chéo baseline).",
+              },
+              uiInteractionVerification: {
+                status: "NOT_RUN_IN_ADAPTER_MODE",
+                detailVi:
+                  "Nút Chạy kiểm chứng chỉ thực thi lớp Adapter (KHÔNG phải End-to-End UI); tương tác UI được kiểm chứng riêng tại bộ JSDOM Mounted & rà soát thủ công (BROWSER_E2E = NOT_RUN).",
+              },
+              screenshotEvidence: {
+                status: "MANUAL_BA_REQUIRED",
+                detailVi:
+                  "Cần Human BA chụp đối soát trực tiếp trên giao diện theo Danh mục ảnh chụp bên trên.",
+              },
+              humanBaAcceptance: {
+                status: "MANUAL_ONLY_NEVER_AUTO_ACCEPTED",
+                detailVi:
+                  "Trạng thái nghiệm thu Human BA luôn giữ nguyên theo ghi nhận thủ công, không bao giờ tự động đánh dấu Đạt.",
+              },
+            },
+            branchDiffSnapshots: [
+              {
+                branchId: "APPROVE_ISOLATED",
+                branchLabelVi: "Nhánh 1 (Cô lập) — Phê duyệt (WAITING_MANAGER → APPROVED)",
+                diffRows: approveDiffRows,
+              },
+              {
+                branchId: "REJECT_ISOLATED",
+                branchLabelVi: "Nhánh 2 (Cô lập) — Từ chối (WAITING_MANAGER → REJECTED, giữ nguyên A)",
+                diffRows: rejectDiffRows,
+              },
+              {
+                branchId: "TIME_FENCE_POST_CUTOFF",
+                branchLabelVi: "Nhánh 3 (Cô lập) — Chặn Commit sau mốc khóa Time Fence (0 đột biến)",
+                diffRows: tfDiffRows,
+              },
+            ],
+          }
+        );
+      }
+
+      if (scenarioId === "SW-16") {
+        const detBefore = swAdapter.getShiftSwapDetail(sw.requestId, cht);
+        const linBefore = detBefore.ok ? detBefore.data.assignmentLineage : null;
+        assertDeep(
+          "STATE_TRANSITION",
+          "[SW-F16] Truy vết chuỗi chuyển nhượng trước đó (A → B APPROVED trên cùng ca & lineage)",
+          "SW-2026-016P|APPROVED|ASG-SW-16-OLD->ASG-SW-16|prevOwner=EMP-A01",
+          linBefore
+            ? `${linBefore.previousSwapRequestCode ?? "NONE"}|${linBefore.previousSwapRequestStatus ?? "NONE"}|${linBefore.assignmentLineageChain.join("->")}|prevOwner=${linBefore.previousAssignmentOwner?.employeeId ?? "NONE"}`
+            : "ERR",
+          Boolean(
+            linBefore &&
+              linBefore.previousSwapRequestCode === "SW-2026-016P" &&
+              linBefore.previousSwapRequestId === "SW-SUP-16-PRIOR" &&
+              linBefore.previousSwapRequestStatus === "APPROVED" &&
+              linBefore.assignmentLineageChain.join("->") === "ASG-SW-16-OLD->ASG-SW-16" &&
+              linBefore.previousAssignmentOwner?.employeeId === "EMP-A01"
+          )
+        );
+        assertDeep(
+          "STATE_TRANSITION",
+          "[SW-F16] Xác minh chủ phân công hợp lệ trước khi xử lý (B đang giữ ASG-SW-16 ACTIVE)",
+          `${sw.requesterEmployeeId}|ACTIVE`,
+          `${asgBefore.employeeId}|${asgBefore.status}`,
+          asgBefore.employeeId === sw.requesterEmployeeId &&
+            asgBefore.status === "ACTIVE" &&
+            linBefore?.currentAssignmentOwner?.employeeId === sw.requesterEmployeeId
+        );
+
         const prev = swAdapter.previewShiftSwapDecision(
           { requestId: sw.requestId, decision: "APPROVE" },
           cht
         );
-        check(prev.ok, "Xem trước duyệt đổi ca hợp lệ");
+        assertDeep(
+          "HTTP_STATUS",
+          "Xem trước phê duyệt đổi ca nối tiếp (B → C)",
+          "200 OK",
+          prev.ok ? "200 OK" : `${prev.httpStatus} ${prev.code}`,
+          prev.ok
+        );
         if (prev.ok) {
+          const shiftIdBefore = asgBefore.shiftInstanceId;
+          const branchIdBefore = sw.branchId;
           const com = swAdapter.commitShiftSwapDecision(
             {
               requestId: sw.requestId,
@@ -1289,23 +1222,198 @@ export function executeIsolatedQcScenarioVerification(
               expectedSourceAssignmentId: prev.data.expectedSourceAssignmentId,
               expectedRecipientEmployeeId: prev.data.expectedRecipientEmployeeId,
               previewToken: prev.data.previewToken,
-              managerNote: "Duyệt kiểm thử tự động QC",
+              managerNote: "Phê duyệt kiểm chứng QC",
             },
             cht
           );
-          check(com.ok && com.data.request.status === "APPROVED", "Chuyển sang APPROVED");
-          check(
-            com.ok && com.data.sourceAssignment.employeeId === sw.recipientEmployeeId,
-            "Chuyển quyền sở hữu phân công sang người nhận"
+          assertDeep(
+            "STATE_TRANSITION",
+            "Trạng thái yêu cầu SW-16 sau duyệt",
+            "APPROVED",
+            com.ok ? com.data.request.status : com.code,
+            com.ok && com.data.request.status === "APPROVED"
+          );
+          assertDeep(
+            "STATE_TRANSITION",
+            "Chuyển chủ sở hữu phân công B → C sau duyệt",
+            sw.recipientEmployeeId,
+            com.ok ? com.data.sourceAssignment.employeeId : "ERROR",
+            com.ok &&
+              com.data.sourceAssignment.employeeId === sw.recipientEmployeeId &&
+              com.data.assignmentLineage?.ownerAfterDecision?.employeeId ===
+                sw.recipientEmployeeId
+          );
+          assertDeep(
+            "MUTATION_GUARD",
+            "Giữ nguyên ca làm việc, chi nhánh và kỹ năng vị trí chuyển nhượng",
+            `${shiftIdBefore}|${branchIdBefore}|${skillBefore}`,
+            com.ok
+              ? `${com.data.sourceAssignment.shiftInstanceId}|${com.data.shift.branchId}|${com.data.sourceAssignment.assignedSkillTagId}`
+              : "ERROR",
+            com.ok &&
+              com.data.sourceAssignment.shiftInstanceId === shiftIdBefore &&
+              com.data.shift.branchId === branchIdBefore &&
+              com.data.sourceAssignment.assignedSkillTagId === skillBefore
+          );
+          const activeAssignmentsOnSlot = isoStore.state.assignments.filter(
+            (a) =>
+              a.shiftInstanceId === shiftIdBefore &&
+              a.assignedSkillTagId === skillBefore &&
+              a.status === "ACTIVE"
+          );
+          assertDeep(
+            "MUTATION_GUARD",
+            "Đảm bảo tính duy nhất phân công ACTIVE (không tạo duplicate active assignment)",
+            "1 ACTIVE assignment",
+            `${activeAssignmentsOnSlot.length} ACTIVE (${activeAssignmentsOnSlot.map((a) => a.assignmentId).join(",")})`,
+            activeAssignmentsOnSlot.length === 1 &&
+              activeAssignmentsOnSlot[0].assignmentId === asgBefore.assignmentId &&
+              activeAssignmentsOnSlot[0].employeeId === sw.recipientEmployeeId
+          );
+          const prior = isoStore.state.shiftSwaps.find(
+            (x) => x.requestId === "SW-SUP-16-PRIOR"
+          )!;
+          const priorAsg = isoStore.state.assignments.find(
+            (a) => a.assignmentId === "ASG-SW-16-OLD"
+          )!;
+          assertDeep(
+            "MUTATION_GUARD",
+            "Bảo toàn bất biến giao dịch A → B trước đó (SW-2026-016P & ASG-SW-16-OLD)",
+            "APPROVED|v2|TRANSFERRED_BY_SWAP|EMP-A01",
+            `${prior.status}|v${prior.version}|${priorAsg.status}|${priorAsg.employeeId}`,
+            prior.status === "APPROVED" &&
+              prior.version === 2 &&
+              priorAsg.status === "TRANSFERRED_BY_SWAP" &&
+              priorAsg.employeeId === "EMP-A01"
+          );
+          // Verify no Undo Swap / no re-action once approved
+          const retryAfterApprove = swAdapter.previewShiftSwapDecision(
+            { requestId: sw.requestId, decision: "REJECT" },
+            cht
+          );
+          assertDeep(
+            "REASON_CODE",
+            "Không hỗ trợ Hoàn tác đổi ca (Undo Swap) sau khi đã APPROVED",
+            "409 SWAP_NOT_ACTIONABLE",
+            retryAfterApprove.ok
+              ? "200 OK"
+              : `${retryAfterApprove.httpStatus} ${retryAfterApprove.code}`,
+            !retryAfterApprove.ok &&
+              retryAfterApprove.httpStatus === 409 &&
+              retryAfterApprove.code === "SWAP_NOT_ACTIONABLE"
           );
         }
-      } else if (scenarioId === "SW-03") {
+
+        // Isolated Rejection branch: verify Reject preserves B ownership & prior A -> B integrity
+        const rejStore = new MultiDomainOperationalStore();
+        const rejAdapter = new LocalDemoShiftSwapApprovalAdapter(rejStore);
+        const rejPrev = rejAdapter.previewShiftSwapDecision(
+          { requestId: "SW-REQ-016", decision: "REJECT" },
+          cht
+        );
+        let rejBranchOk = false;
+        let rejBranchActual = "PREVIEW_ERR";
+        if (rejPrev.ok) {
+          const rejCom = rejAdapter.commitShiftSwapDecision(
+            {
+              requestId: "SW-REQ-016",
+              decision: "REJECT",
+              expectedVersion: rejPrev.data.expectedVersion,
+              expectedSourceAssignmentId: rejPrev.data.expectedSourceAssignmentId,
+              expectedRecipientEmployeeId: rejPrev.data.expectedRecipientEmployeeId,
+              previewToken: rejPrev.data.previewToken,
+              managerNote: "Từ chối kiểm chứng QC: giữ nguyên phân công cho B.",
+            },
+            cht
+          );
+          const rejPrior = rejStore.state.shiftSwaps.find(
+            (x) => x.requestId === "SW-SUP-16-PRIOR"
+          )!;
+          rejBranchOk = Boolean(
+            rejCom.ok &&
+              rejCom.data.request.status === "REJECTED" &&
+              rejCom.data.sourceAssignment.employeeId === "EMP-B01" &&
+              rejPrior.status === "APPROVED" &&
+              rejPrior.version === 2
+          );
+          rejBranchActual = rejCom.ok
+            ? `${rejCom.data.request.status}|owner=${rejCom.data.sourceAssignment.employeeId}|prior=${rejPrior.status}`
+            : `${rejCom.httpStatus} ${rejCom.code}`;
+        }
+        assertDeep(
+          "STATE_TRANSITION",
+          "[SW-F16] Nhánh Từ chối cô lập giữ nguyên B làm chủ phân công & không đổi giao dịch A → B",
+          "REJECTED|owner=EMP-B01|prior=APPROVED",
+          rejBranchActual,
+          rejBranchOk
+        );
+
+        return finish(
+          "EXECUTABLE_FULL_PATH_PASS",
+          `Hoàn tất kiểm chứng truy vết nối tiếp A → B → C cho ${scenarioId} (${assertions} chốt kiểm tra đạt).`,
+          sw.requestId
+        );
+      }
+
+      if (scenarioId === "SW-03") {
+        const detBefore = swAdapter.getShiftSwapDetail(sw.requestId, cht);
+        assertDeep(
+          "STATE_TRANSITION",
+          "Đầu vào SW-03 WAITING_MANAGER, có quyền thao tác và đúng chủ sở hữu gốc",
+          `WAITING_MANAGER|canAct=true|owner=${ownerBefore}`,
+          detBefore.ok
+            ? `${detBefore.data.request.status}|canAct=${detBefore.data.canManagerAct}|owner=${detBefore.data.actualShiftOwner?.employeeId ?? "NONE"}`
+            : detBefore.code,
+          detBefore.ok &&
+            detBefore.data.request.status === "WAITING_MANAGER" &&
+            detBefore.data.canManagerAct &&
+            detBefore.data.actualShiftOwner?.employeeId === ownerBefore
+        );
+        const simClockDisplay = detBefore.ok
+          ? `${detBefore.data.businessClockDisplayVi} (${detBefore.data.businessClockIso})`
+          : "12/11/2026 09:00";
+
         const prev = swAdapter.previewShiftSwapDecision(
           { requestId: sw.requestId, decision: "REJECT" },
           cht
         );
-        check(prev.ok, "Xem trước từ chối đổi ca");
+        assertDeep(
+          "HTTP_STATUS",
+          "Xem trước từ chối đổi ca",
+          "200 OK",
+          prev.ok ? "200 OK" : prev.code,
+          prev.ok
+        );
         if (prev.ok) {
+          for (const invalidNote of ["", "   ", "ab", "  a  "]) {
+            const invalidCommit = swAdapter.commitShiftSwapDecision(
+              {
+                requestId: sw.requestId,
+                decision: "REJECT",
+                expectedVersion: prev.data.expectedVersion,
+                expectedSourceAssignmentId: prev.data.expectedSourceAssignmentId,
+                expectedRecipientEmployeeId: prev.data.expectedRecipientEmployeeId,
+                previewToken: prev.data.previewToken,
+                managerNote: invalidNote,
+              },
+              cht
+            );
+            assertDeep(
+              "REASON_CODE",
+              `[SW-F06] Chặn lý do từ chối không hợp lệ ("${invalidNote}")`,
+              "422 REJECT_REASON_REQUIRED",
+              invalidCommit.ok
+                ? "200 OK"
+                : `${invalidCommit.httpStatus} ${invalidCommit.code}`,
+              !invalidCommit.ok &&
+                invalidCommit.httpStatus === 422 &&
+                invalidCommit.code === "REJECT_REASON_REQUIRED" &&
+                sw.status === statusBefore &&
+                asgBefore.employeeId === ownerBefore &&
+                sw.auditTrail.length === auditLenBefore
+            );
+          }
+
           const com = swAdapter.commitShiftSwapDecision(
             {
               requestId: sw.requestId,
@@ -1314,30 +1422,455 @@ export function executeIsolatedQcScenarioVerification(
               expectedSourceAssignmentId: prev.data.expectedSourceAssignmentId,
               expectedRecipientEmployeeId: prev.data.expectedRecipientEmployeeId,
               previewToken: prev.data.previewToken,
-              managerNote: "Từ chối giữ nhân sự chính",
+              managerNote: "Từ chối giữ nhân sự ca chính",
             },
             cht
           );
-          check(com.ok && com.data.request.status === "REJECTED", "Chuyển sang REJECTED");
-          check(
-            com.ok && com.data.sourceAssignment.employeeId === sw.requesterEmployeeId,
-            "Giữ nguyên chủ sở hữu gốc"
+          assertDeep(
+            "STATE_TRANSITION",
+            "Trạng thái yêu cầu -> REJECTED",
+            "REJECTED",
+            com.ok ? com.data.request.status : com.code,
+            com.ok && com.data.request.status === "REJECTED"
+          );
+          assertDeep(
+            "MUTATION_GUARD",
+            "Giữ nguyên chủ sở hữu gốc",
+            ownerBefore,
+            com.ok ? com.data.sourceAssignment.employeeId : "ERROR",
+            com.ok && com.data.sourceAssignment.employeeId === ownerBefore
+          );
+          assertDeep(
+            "STATE_TRANSITION",
+            "Lưu lý do từ chối, mốc Simulated Business Clock & cập nhật nhật ký xử lý",
+            "12/11/2026 09:00 | Từ chối giữ nhân sự ca chính | audit+1",
+            com.ok
+              ? `${com.data.request.decidedAtDisplay ?? "NULL"} | ${com.data.request.managerDecisionNote ?? ""} | audit=${com.data.request.auditTrail.length}`
+              : "ERROR",
+            com.ok &&
+              com.data.request.decidedAtDisplay === "12/11/2026 09:00" &&
+              com.data.request.managerDecisionNote === "Từ chối giữ nhân sự ca chính" &&
+              com.data.request.auditTrail.length === auditLenBefore + 1 &&
+              com.data.request.auditTrail[com.data.request.auditTrail.length - 1]
+                .atDisplay === "12/11/2026 09:00"
+          );
+          const lastAudit =
+            com.ok ? com.data.request.auditTrail[com.data.request.auditTrail.length - 1] : undefined;
+          assertDeep(
+            "STATE_TRANSITION",
+            "Nhật ký từ chối ghi nhận đúng actor, nhãn hành động & tone DANGER",
+            "Từ chối đổi ca | Nguyễn Minh Anh | DANGER",
+            com.ok && lastAudit
+              ? `${lastAudit.actionLabelVi} | ${lastAudit.actorName} | ${lastAudit.tone}`
+              : "MISSING",
+            Boolean(
+              com.ok &&
+                lastAudit?.actionLabelVi === "Từ chối đổi ca" &&
+                lastAudit.actorName === "Nguyễn Minh Anh" &&
+                lastAudit.tone === "DANGER"
+            )
+          );
+          const repeatAfterReject = swAdapter.previewShiftSwapDecision(
+            { requestId: sw.requestId, decision: "APPROVE" },
+            cht
+          );
+          assertDeep(
+            "HTTP_STATUS",
+            "Chặn thao tác lặp lại sau khi đã từ chối (không có Undo Swap)",
+            "409 SWAP_NOT_ACTIONABLE",
+            repeatAfterReject.ok
+              ? "200 OK"
+              : `${repeatAfterReject.httpStatus} ${repeatAfterReject.code}`,
+            !repeatAfterReject.ok &&
+              repeatAfterReject.httpStatus === 409 &&
+              repeatAfterReject.code === "SWAP_NOT_ACTIONABLE"
           );
         }
-      } else if (scenarioId === "SW-04" || scenarioId === "SW-05") {
+        const allRulesPassed = deepAssertions
+          .filter((a) => ["REASON_CODE", "HTTP_STATUS", "USER_MESSAGE_VI"].includes(a.category))
+          .every((a) => a.passed);
+        const allMutationsPassed = deepAssertions
+          .filter((a) => ["STATE_TRANSITION", "MUTATION_GUARD"].includes(a.category))
+          .every((a) => a.passed);
+        return finish(
+          "EXPECTED_GUARD_PASS",
+          `Từ chối ${scenarioId} chặn lý do rỗng/<3 ký tự (422 REJECT_REASON_REQUIRED) và giữ nguyên chủ sở hữu gốc (${assertions} chốt kiểm tra).`,
+          sw.requestId,
+          null,
+          true,
+          {
+            simulatedBusinessClockVi: simClockDisplay,
+            verificationLayers: {
+              businessRuleVerification: {
+                status: allRulesPassed ? "PASSED" : "FAILED",
+                detailVi:
+                  "Kiểm chứng rule lý do từ chối bắt buộc (>= 3 ký tự không khoảng trắng), từ chối đổi ca và chặn thao tác lặp lại qua Local Demo Adapter.",
+              },
+              stateMutationVerification: {
+                status: allMutationsPassed ? "PASSED" : "FAILED",
+                detailVi:
+                  "Đảm bảo 0 đột biến khi validation thất bại; khi từ chối hợp lệ giữ nguyên phân công A, lưu lý do & nhật ký đúng Simulated Business Clock.",
+              },
+              uiInteractionVerification: {
+                status: "NOT_RUN_IN_ADAPTER_MODE",
+                detailVi:
+                  "Trạng thái disable/màu xám trung tính của nút Xác nhận từ chối được kiểm chứng qua bộ JSDOM Mounted UI; BROWSER_E2E = NOT_RUN.",
+              },
+              screenshotEvidence: {
+                status: "MANUAL_BA_REQUIRED",
+                detailVi:
+                  "Cần Human BA chụp màn hình Bottom Sheet từ chối (chưa nhập/dưới 3 ký tự vs hợp lệ) và trạng thái sau từ chối.",
+              },
+              humanBaAcceptance: {
+                status: "MANUAL_ONLY_NEVER_AUTO_ACCEPTED",
+                detailVi:
+                  "Trạng thái nghiệm thu Human BA luôn giữ nguyên theo ghi nhận thủ công, không bao giờ tự động đánh dấu Đạt.",
+              },
+            },
+          }
+        );
+      }
+
+      if (scenarioId === "SW-04" || scenarioId === "SW-05") {
+        const det1 = swAdapter.getShiftSwapDetail(sw.requestId, cht);
+        const det2 = swAdapter.getShiftSwapDetail(sw.requestId, cht);
+        const expectedOwnerId = scenarioId === "SW-04" ? "EMP-B01" : "EMP-A01";
+        assertDeep(
+          "STATE_TRANSITION",
+          "Chế độ bản ghi lịch sử chỉ đọc & chủ sở hữu phân công thực tế",
+          `canManagerAct=false|owner=${expectedOwnerId}`,
+          det1.ok
+            ? `canManagerAct=${det1.data.canManagerAct}|owner=${det1.data.actualShiftOwner?.employeeId ?? "NONE"}`
+            : det1.code,
+          det1.ok &&
+            det2.ok &&
+            !det1.data.canManagerAct &&
+            det1.data.actualShiftOwner?.employeeId === expectedOwnerId
+        );
+
+        // SW-F07: Timeline & Time Fence Chronology Integrity
+        const submittedMs = parseViDateTimeMs(sw.submittedAtDisplay);
+        const peerAcceptedMs = parseViDateTimeMs(sw.peerAcceptedAtDisplay);
+        const decidedMs = parseViDateTimeMs(sw.decidedAtDisplay);
+        const cutoffMs = det1.ok ? Date.parse(det1.data.timeFenceCutoffIso) : NaN;
+        const timelineChronoOk =
+          submittedMs !== null &&
+          peerAcceptedMs !== null &&
+          decidedMs !== null &&
+          !Number.isNaN(cutoffMs) &&
+          submittedMs <= peerAcceptedMs &&
+          peerAcceptedMs <= decidedMs &&
+          decidedMs <= cutoffMs;
+        assertDeep(
+          "REASON_CODE",
+          "[SW-F07] Trình tự thời gian lịch sử hợp lệ (Gửi <= Nhận <= Duyệt/Từ chối <= Hạn chót ca)",
+          `Gửi <= Nhận <= Xử lý <= ${det1.ok ? det1.data.timeFenceCutoffDisplayVi : "CUTOFF"}`,
+          `${sw.submittedAtDisplay} <= ${sw.peerAcceptedAtDisplay ?? "NULL"} <= ${sw.decidedAtDisplay ?? "NULL"}`,
+          timelineChronoOk
+        );
+
+        // SW-F08: Audit Trail Completeness & Chronology
+        const auditTimes = sw.auditTrail.map((ev) => parseViDateTimeMs(ev.atDisplay));
+        const uniqueIds = new Set(sw.auditTrail.map((ev) => ev.eventId)).size;
+        const expectedDecisionLabel =
+          scenarioId === "SW-04" ? "Quản lý duyệt đổi ca" : "Quản lý từ chối đổi ca";
+        const lastEv = sw.auditTrail[sw.auditTrail.length - 1];
+        const auditCompleteOk =
+          sw.auditTrail.length === 3 &&
+          uniqueIds === 3 &&
+          auditTimes.every((t): t is number => t !== null) &&
+          auditTimes[0] <= auditTimes[1] &&
+          auditTimes[1] <= auditTimes[2] &&
+          lastEv?.actionLabelVi === expectedDecisionLabel &&
+          lastEv?.atDisplay === sw.decidedAtDisplay &&
+          lastEv?.actorName.includes("Nguyễn Minh Anh") &&
+          Boolean(sw.managerDecisionNote && lastEv?.detailVi.includes(sw.managerDecisionNote));
+        assertDeep(
+          "STATE_TRANSITION",
+          "[SW-F08] Nhật ký lịch sử đủ 3 sự kiện không trùng lặp, đúng thứ tự & actor",
+          `3 sự kiện | ${expectedDecisionLabel} @ ${sw.decidedAtDisplay}`,
+          `${sw.auditTrail.length} sự kiện (unique=${uniqueIds}) | ${lastEv?.actionLabelVi ?? "NONE"} @ ${lastEv?.atDisplay ?? "NULL"}`,
+          auditCompleteOk
+        );
+
+        const prevApprove = swAdapter.previewShiftSwapDecision(
+          { requestId: sw.requestId, decision: "APPROVE" },
+          cht
+        );
+        const prevReject = swAdapter.previewShiftSwapDecision(
+          { requestId: sw.requestId, decision: "REJECT" },
+          cht
+        );
+        assertDeep(
+          "HTTP_STATUS",
+          "Chặn thao tác lặp lại (APPROVE & REJECT trên bản ghi lịch sử)",
+          "409 SWAP_NOT_ACTIONABLE (cả 2 nhánh)",
+          `${prevApprove.ok ? "200" : `${prevApprove.httpStatus} ${prevApprove.code}`} | ${prevReject.ok ? "200" : `${prevReject.httpStatus} ${prevReject.code}`}`,
+          !prevApprove.ok &&
+            prevApprove.httpStatus === 409 &&
+            prevApprove.code === "SWAP_NOT_ACTIONABLE" &&
+            !prevReject.ok &&
+            prevReject.httpStatus === 409 &&
+            prevReject.code === "SWAP_NOT_ACTIONABLE"
+        );
+        assertDeep(
+          "MUTATION_GUARD",
+          "Không biến đổi chủ sở hữu, trạng thái và nhật ký khi mở xem / gọi chặn",
+          `${statusBefore}|${ownerBefore}|audit=3`,
+          `${sw.status}|${asgBefore.employeeId}|audit=${sw.auditTrail.length}`,
+          sw.status === statusBefore &&
+            asgBefore.employeeId === ownerBefore &&
+            sw.auditTrail.length === 3
+        );
+        const simClockDisplay = det1.ok
+          ? `${det1.data.businessClockDisplayVi} (${det1.data.businessClockIso})`
+          : sw.decidedAtDisplay ?? "09/11/2026";
+        const allRulesPassed = deepAssertions
+          .filter((a) => ["REASON_CODE", "HTTP_STATUS"].includes(a.category))
+          .every((a) => a.passed);
+        const allMutationsPassed = deepAssertions
+          .filter((a) => ["STATE_TRANSITION", "MUTATION_GUARD"].includes(a.category))
+          .every((a) => a.passed);
+        return finish(
+          "EXPECTED_GUARD_PASS",
+          `Bản ghi lịch sử ${scenarioId} đảm bảo trình tự mốc thời gian (SW-F07), đủ 3 sự kiện nhật ký (SW-F08) và chặn thao tác lặp lại 409 với 0 biến đổi.`,
+          sw.requestId,
+          null,
+          true,
+          {
+            simulatedBusinessClockVi: simClockDisplay,
+            verificationLayers: {
+              businessRuleVerification: {
+                status: allRulesPassed ? "PASSED" : "FAILED",
+                detailVi:
+                  "Kiểm chứng mốc thời gian Gửi <= Nhận <= Quyết định <= Mốc khóa 4h và chốt chặn 409 SWAP_NOT_ACTIONABLE qua Adapter.",
+              },
+              stateMutationVerification: {
+                status: allMutationsPassed ? "PASSED" : "FAILED",
+                detailVi:
+                  "Mở xem lặp lại & gọi preview hành động đều tạo 0 đột biến trên Request, Assignment và Audit Trail 3 sự kiện.",
+              },
+              uiInteractionVerification: {
+                status: "NOT_RUN_IN_ADAPTER_MODE",
+                detailVi:
+                  "Hiển thị thẻ kết quả, nút mở rộng Lịch sử xử lý (3 sự kiện) được kiểm chứng riêng qua JSDOM Mounted UI; BROWSER_E2E = NOT_RUN.",
+              },
+              screenshotEvidence: {
+                status: "MANUAL_BA_REQUIRED",
+                detailVi:
+                  "Cần Human BA chụp màn hình chi tiết lịch sử (mở rộng Lịch sử xử lý 3 sự kiện) để nghiệm thu.",
+              },
+              humanBaAcceptance: {
+                status: "MANUAL_ONLY_NEVER_AUTO_ACCEPTED",
+                detailVi:
+                  "Trạng thái nghiệm thu Human BA luôn giữ nguyên theo ghi nhận thủ công, không bao giờ tự động đánh dấu Đạt.",
+              },
+            },
+          }
+        );
+      }
+
+      if (scenarioId === "SW-06") {
         const det = swAdapter.getShiftSwapDetail(sw.requestId, cht);
-        check(det.ok && !det.data.canManagerAct, "Bản ghi lịch sử ở chế độ chỉ đọc");
-        const prev = swAdapter.previewShiftSwapDecision(
-          { requestId: sw.requestId, decision: "APPROVE" },
+        const peerCheck = det.ok ? det.data.validationChecks.find((c) => c.code === "PEER_ACCEPTED") : undefined;
+        assertDeep("REASON_CODE", "Kiểm tra điều kiện PEER_ACCEPTED", "PEER_ACCEPTED = false", peerCheck ? `PEER_ACCEPTED = ${peerCheck.passed}` : "MISSING", Boolean(peerCheck && !peerCheck.passed));
+        assertDeep("STATE_TRANSITION", "Khóa thao tác Quản lý khi chờ đồng nghiệp", "canManagerAct = false", det.ok ? `canManagerAct = ${det.data.canManagerAct}` : det.code, det.ok && !det.data.canManagerAct);
+        const prevApp = swAdapter.previewShiftSwapDecision({ requestId: sw.requestId, decision: "APPROVE" }, cht);
+        const prevRej = swAdapter.previewShiftSwapDecision({ requestId: sw.requestId, decision: "REJECT" }, cht);
+        assertDeep("HTTP_STATUS", "Chặn Quản lý Approve & Reject khi đồng nghiệp chưa đồng ý", "409 SWAP_NOT_ACTIONABLE (cả 2 nhánh)", `${prevApp.ok ? "200" : `${prevApp.httpStatus} ${prevApp.code}`} | ${prevRej.ok ? "200" : `${prevRej.httpStatus} ${prevRej.code}`}`, !prevApp.ok && prevApp.httpStatus === 409 && prevApp.code === "SWAP_NOT_ACTIONABLE" && !prevRej.ok && prevRej.httpStatus === 409 && prevRej.code === "SWAP_NOT_ACTIONABLE");
+        const directCommit = swAdapter.commitShiftSwapDecision(
+          {
+            requestId: sw.requestId,
+            decision: "APPROVE",
+            expectedVersion: sw.version,
+            expectedSourceAssignmentId: sw.sourceAssignmentId,
+            expectedRecipientEmployeeId: sw.recipientEmployeeId,
+            previewToken: "FORGED",
+          },
           cht
         );
-        check(prev.ok === false && prev.httpStatus === 409, "Chặn thao tác lặp lại 409");
-      } else if (scenarioId === "SW-13") {
-        const prev = swAdapter.previewShiftSwapDecision(
-          { requestId: sw.requestId, decision: "APPROVE" },
+        assertDeep("HTTP_STATUS", "Chặn tại commit boundary không cho bypass UI", "409 SWAP_NOT_ACTIONABLE", directCommit.ok ? "200 OK" : `${directCommit.httpStatus} ${directCommit.code}`, !directCommit.ok && directCommit.httpStatus === 409 && directCommit.code === "SWAP_NOT_ACTIONABLE");
+        assertDeep("USER_MESSAGE_VI", "Thông báo tiếng Việt giải thích chờ đồng nghiệp xác nhận", "Chứa từ khóa chờ đồng nghiệp / trạng thái", prevApp.ok ? "" : prevApp.message, !prevApp.ok && (prevApp.message.toLowerCase().includes("đồng nghiệp") || prevApp.message.toLowerCase().includes("chờ")));
+        assertDeep("MUTATION_GUARD", "Giữ nguyên trạng thái WAITING_PEER, chủ sở hữu & không sinh audit quyết định", `${statusBefore}|${ownerBefore}|${auditLenBefore}`, `${sw.status}|${asgBefore.employeeId}|${sw.auditTrail.length}`, sw.status === statusBefore && asgBefore.employeeId === ownerBefore && sw.auditTrail.length === auditLenBefore);
+        return finish("EXPECTED_GUARD_PASS", "SW-06 chặn đúng 409 SWAP_NOT_ACTIONABLE (Approve & Reject + commit boundary) với 0 biến đổi.", sw.requestId);
+      }
+
+      // QC-03: Deep guard verification for SW-07..SW-12
+      const expectedEligibilityFailCode: Record<string, string> = {
+        "SW-07": "RECIPIENT_ACTIVE",
+        "SW-08": "RECIPIENT_BRANCH",
+        "SW-09": "RECIPIENT_EXACT_SKILL",
+        "SW-10": "NO_SCHEDULE_OVERLAP",
+        "SW-11": "NO_CONFLICTING_LEAVE",
+        "SW-12": "TIME_FENCE",
+      };
+      if (expectedEligibilityFailCode[scenarioId]) {
+        const expectedRule = expectedEligibilityFailCode[scenarioId];
+        const det = swAdapter.getShiftSwapDetail(sw.requestId, cht);
+        const failedRule = det.ok
+          ? det.data.validationChecks.find((c) => c.code === expectedRule && !c.passed)
+          : undefined;
+        assertDeep("REASON_CODE", `Xác định đúng điều kiện không đạt (${expectedRule})`, `${expectedRule} = false`, failedRule ? `${failedRule.code} = false` : "NOT_FAILED", Boolean(failedRule));
+        const prev = swAdapter.previewShiftSwapDecision({ requestId: sw.requestId, decision: "APPROVE" }, cht);
+        assertDeep("HTTP_STATUS", "Mã HTTP & mã lỗi chặn phê duyệt", "422 SWAP_INELIGIBLE", prev.ok ? "200 OK" : `${prev.httpStatus} ${prev.code}`, !prev.ok && prev.httpStatus === 422 && prev.code === "SWAP_INELIGIBLE");
+        const directApproveCommit = swAdapter.commitShiftSwapDecision(
+          {
+            requestId: sw.requestId,
+            decision: "APPROVE",
+            expectedVersion: sw.version,
+            expectedSourceAssignmentId: sw.sourceAssignmentId,
+            expectedRecipientEmployeeId: sw.recipientEmployeeId,
+            previewToken: "FORGED",
+          },
           cht
         );
-        check(prev.ok, "Tạo bản xem trước v1");
+        assertDeep("HTTP_STATUS", "Chặn Approve tại commit boundary (không dựa vào nút UI disable)", "422 SWAP_INELIGIBLE", directApproveCommit.ok ? "200 OK" : `${directApproveCommit.httpStatus} ${directApproveCommit.code}`, !directApproveCommit.ok && directApproveCommit.httpStatus === 422 && directApproveCommit.code === "SWAP_INELIGIBLE");
+        assertDeep("USER_MESSAGE_VI", "Thông báo tiếng Việt khớp đúng nguyên nhân chặn", failedRule?.detailVi ?? expectedRule, prev.ok ? "" : prev.message, !prev.ok && Boolean(failedRule) && prev.message.includes(failedRule!.detailVi.slice(0, 12)));
+        assertDeep("MUTATION_GUARD", "Không biến đổi trạng thái, chủ sở hữu ca, kỹ năng hoặc nhật ký", `${statusBefore}|${ownerBefore}|${skillBefore}|${auditLenBefore}`, `${sw.status}|${asgBefore.employeeId}|${asgBefore.assignedSkillTagId}|${sw.auditTrail.length}`, sw.status === statusBefore && asgBefore.employeeId === ownerBefore && asgBefore.assignedSkillTagId === skillBefore && sw.auditTrail.length === auditLenBefore);
+
+        if (scenarioId === "SW-10") {
+          assertDeep(
+            "USER_MESSAGE_VI",
+            "[SW-10] Cung cấp đầy đủ ngữ cảnh ca trùng (Tên ca, Ngày công, Khung giờ, Chi nhánh)",
+            "Ca Giữa Ngày | 25/11/2026 | 10:00–18:00 | HMK Nguyễn Trãi",
+            det.ok && det.data.scheduleConflictContext
+              ? `${det.data.scheduleConflictContext.shiftName} | ${det.data.scheduleConflictContext.businessWorkDate} | ${det.data.scheduleConflictContext.timeRange} | ${det.data.scheduleConflictContext.branchName}`
+              : "MISSING",
+            Boolean(
+              det.ok &&
+                det.data.scheduleConflictContext &&
+                det.data.scheduleConflictContext.shiftName.includes("Ca Giữa Ngày") &&
+                det.data.scheduleConflictContext.businessWorkDate === "25/11/2026" &&
+                det.data.scheduleConflictContext.timeRange === "10:00–18:00" &&
+                det.data.scheduleConflictContext.branchName === "HMK Nguyễn Trãi"
+            )
+          );
+        }
+
+        if (scenarioId === "SW-11") {
+          assertDeep(
+            "USER_MESSAGE_VI",
+            "[SW-11] Wording chuẩn tiếng Việt & gắn mã đơn nghỉ phép kèm liên kết trong phạm vi",
+            "Người nhận có đơn nghỉ phép đã duyệt trùng với khung giờ ca này. | LV-2026-SW11 | canOpen=true",
+            det.ok && det.data.leaveConflictContext
+              ? `${failedRule?.detailVi ?? ""} | ${det.data.leaveConflictContext.requestCode ?? "NULL"} | canOpen=${det.data.leaveConflictContext.canOpenDetail}`
+              : "MISSING",
+            Boolean(
+              det.ok &&
+                failedRule?.detailVi ===
+                  "Người nhận có đơn nghỉ phép đã duyệt trùng với khung giờ ca này." &&
+                det.data.leaveConflictContext?.requestCode === "LV-2026-SW11" &&
+                det.data.leaveConflictContext.canOpenDetail &&
+                det.data.leaveConflictContext.detailRoute ===
+                  "/manager/approvals/leaves/LV-SUP-SW11"
+            )
+          );
+        }
+
+        if (scenarioId === "SW-12") {
+          assertDeep(
+            "STATE_TRANSITION",
+            "[SW-12] Đồng bộ Scenario Evaluation Time (14/11 05:30) > Cutoff (14/11 04:00) và không tự chuyển EXPIRED",
+            "WAITING_MANAGER | clock=14/11/2026 05:30 | cutoff=14/11/2026 04:00",
+            det.ok
+              ? `${det.data.request.status} | clock=${det.data.businessClockDisplayVi} | cutoff=${det.data.timeFenceCutoffDisplayVi}`
+              : "ERROR",
+            Boolean(
+              det.ok &&
+                det.data.request.status === "WAITING_MANAGER" &&
+                det.data.businessClockDisplayVi === "14/11/2026 05:30" &&
+                det.data.timeFenceCutoffDisplayVi === "14/11/2026 04:00"
+            )
+          );
+
+          // Boundary checks around 14/11/2026 04:00 cutoff using isolated stores
+          const bStore = new MultiDomainOperationalStore();
+          const bAdp = new LocalDemoShiftSwapApprovalAdapter(bStore);
+          bStore.setBusinessClockOverrideIso("2026-11-14T03:59:00+07:00");
+          const beforeCut = bAdp.previewShiftSwapDecision(
+            { requestId: sw.requestId, decision: "APPROVE" },
+            cht
+          );
+          bStore.setBusinessClockOverrideIso("2026-11-14T04:00:00+07:00");
+          const atCut = bAdp.previewShiftSwapDecision(
+            { requestId: sw.requestId, decision: "APPROVE" },
+            cht
+          );
+          bStore.setBusinessClockOverrideIso("2026-11-14T04:01:00+07:00");
+          const afterCut = bAdp.previewShiftSwapDecision(
+            { requestId: sw.requestId, decision: "APPROVE" },
+            cht
+          );
+          assertDeep(
+            "REASON_CODE",
+            "[SW-12] Kiểm tra biên mốc khóa (03:59 Đạt | 04:00 Đạt | 04:01 Chặn 422)",
+            "03:59=OK | 04:00=OK | 04:01=422",
+            `03:59=${beforeCut.ok ? "OK" : beforeCut.httpStatus} | 04:00=${atCut.ok ? "OK" : atCut.httpStatus} | 04:01=${afterCut.ok ? "OK" : afterCut.httpStatus}`,
+            beforeCut.ok &&
+              atCut.ok &&
+              !afterCut.ok &&
+              afterCut.httpStatus === 422 &&
+              afterCut.code === "SWAP_INELIGIBLE"
+          );
+        }
+
+        if (
+          scenarioId === "SW-07" ||
+          scenarioId === "SW-08" ||
+          scenarioId === "SW-09" ||
+          scenarioId === "SW-10" ||
+          scenarioId === "SW-11" ||
+          scenarioId === "SW-12"
+        ) {
+          const rejStore = new MultiDomainOperationalStore();
+          const rejAdp = new LocalDemoShiftSwapApprovalAdapter(rejStore);
+          const rejPrev = rejAdp.previewShiftSwapDecision({ requestId: sw.requestId, decision: "REJECT" }, cht);
+          assertDeep("HTTP_STATUS", "Nhánh Từ chối trên yêu cầu không đủ điều kiện vẫn khả dụng", "200 OK", rejPrev.ok ? "200 OK" : `${rejPrev.httpStatus} ${rejPrev.code}`, rejPrev.ok);
+          if (rejPrev.ok) {
+            const rejCom = rejAdp.commitShiftSwapDecision(
+              {
+                requestId: sw.requestId,
+                decision: "REJECT",
+                expectedVersion: rejPrev.data.expectedVersion,
+                expectedSourceAssignmentId: rejPrev.data.expectedSourceAssignmentId,
+                expectedRecipientEmployeeId: rejPrev.data.expectedRecipientEmployeeId,
+                previewToken: rejPrev.data.previewToken,
+                managerNote: `Từ chối do không đạt ${expectedRule}`,
+              },
+              cht
+            );
+            assertDeep(
+              "STATE_TRANSITION",
+              "[SW-F10] Sau khi Reject giữ nguyên Historical Consent & Assignment Owner ban đầu",
+              `REJECTED|peerAccepted=true|owner=${ownerBefore}`,
+              rejCom.ok
+                ? `${rejCom.data.request.status}|peerAccepted=${rejCom.data.request.peerAccepted}|owner=${rejCom.data.actualShiftOwner?.employeeId ?? "NONE"}`
+                : rejCom.code,
+              rejCom.ok &&
+                rejCom.data.request.status === "REJECTED" &&
+                rejCom.data.request.peerAccepted &&
+                Boolean(rejCom.data.request.peerAcceptedAtDisplay) &&
+                rejCom.data.actualShiftOwner?.employeeId === ownerBefore
+            );
+          }
+        }
+        return finish(
+          "EXPECTED_GUARD_PASS",
+          `${scenarioId} chặn đúng 422 SWAP_INELIGIBLE (${expectedRule}) tại preview & commit boundary với 0 biến đổi dữ liệu.`,
+          sw.requestId,
+          null,
+          true,
+          det.ok
+            ? {
+                simulatedBusinessClockVi: `${det.data.businessClockDisplayVi} (${det.data.businessClockIso})`,
+              }
+            : undefined
+        );
+      }
+
+      if (scenarioId === "SW-13") {
+        const prev = swAdapter.previewShiftSwapDecision({ requestId: sw.requestId, decision: "APPROVE" }, cht);
+        assertDeep("HTTP_STATUS", "Tạo bản xem trước v1", "200 OK", prev.ok ? "200 OK" : prev.code, prev.ok);
         isoStore.qcBumpEntityVersionForStaleConflict(sw.requestId);
         if (prev.ok) {
           const com = swAdapter.commitShiftSwapDecision(
@@ -1351,72 +1884,343 @@ export function executeIsolatedQcScenarioVerification(
             },
             cht
           );
-          check(com.ok === false && com.httpStatus === 409, "Chặn 409 khi version thay đổi đồng thời");
+          assertDeep("REASON_CODE", "Chặn xung đột phiên bản đồng thời", "409 STALE_VERSION_CONFLICT", com.ok ? "200 OK" : `${com.httpStatus} ${com.code}`, !com.ok && com.httpStatus === 409 && com.code === "STALE_VERSION_CONFLICT");
+          assertDeep("MUTATION_GUARD", "Chủ sở hữu phân công không bị ghi đè", ownerBefore, asgBefore.employeeId, asgBefore.employeeId === ownerBefore);
         }
-      } else if (scenarioId === "SW-14") {
-        const selfRes = swAdapter.previewShiftSwapDecision(
-          { requestId: sw.requestId, decision: "APPROVE" },
-          cht
-        );
-        check(selfRes.ok === false && selfRes.httpStatus === 422, "Chặn CHT tự duyệt đơn của mình");
-        const roRes = swAdapter.previewShiftSwapDecision(
-          { requestId: sw.requestId, decision: "APPROVE" },
-          tkOnly
-        );
-        check(roRes.ok === false && roRes.httpStatus === 403, "Chặn QL chỉ có quyền chấm công");
-      } else if (scenarioId === "SW-15") {
-        const prev = swAdapter.previewShiftSwapDecision(
-          { requestId: sw.requestId, decision: "APPROVE" },
-          cht
-        );
-        check(
-          prev.ok === false && prev.code === "TWO_WAY_SWAP_CONTRACT_PENDING",
-          "Chặn an toàn TWO_WAY_SWAP_CONTRACT_PENDING"
-        );
-        return {
-          scenarioId,
-          passed: true,
-          executionClass: "CONTRACT_PENDING_GUARD",
-          executedAtDisplay: nowVi,
-          summaryVi:
-            "SW-15 kiểm chứng thành công ranh giới TWO_WAY_SWAP_CONTRACT_PENDING: khóa duyệt và không biến đổi dữ liệu giả định.",
-          assertionsChecked: assertions,
-          diffRows: isoStore.getBeforeAfterDiffRows(sw.requestId),
-        };
-      } else {
-        // SW-06..SW-12 ineligible / non-actionable guards
-        const prev = swAdapter.previewShiftSwapDecision(
-          { requestId: sw.requestId, decision: "APPROVE" },
-          cht
-        );
-        check(!prev.ok, `Chặn duyệt đúng quy tắc cho ${scenarioId}`);
+        return finish("EXPECTED_GUARD_PASS", "SW-13 chặn đúng 409 STALE_VERSION_CONFLICT với 0 chuyển ca sai lệch.", sw.requestId);
       }
 
-      return {
-        scenarioId,
-        passed: true,
-        executionClass: "ADAPTER_INTEGRATION",
-        executedAtDisplay: nowVi,
-        summaryVi: `Hoàn tất kiểm chứng ${scenarioId} (${assertions} chốt kiểm tra đạt 100%).`,
-        assertionsChecked: assertions,
-        diffRows: isoStore.getBeforeAfterDiffRows(sw.requestId),
-      };
-    }
-
-    if (scenarioId.startsWith("SRC-")) {
-      const src = isoStore.state.srcRequests.find((x) => x.scenarioCode === scenarioId)!;
-      check(Boolean(src), "Tồn tại bản ghi Hủy đăng ký ca");
-      isoStore.ensureBaselineCaptured(src.requestId);
-
-      if (["SRC-01", "SRC-02", "SRC-09", "SRC-10", "SRC-14"].includes(scenarioId)) {
-        const detBefore = srcAdapter.getSrcDetail(src.requestId, cht);
-        check(detBefore.ok, "Đọc chi tiết SRC");
-        const slotsBefore = detBefore.ok ? detBefore.data.skillBucket.availableSlots : 0;
-        const prev = srcAdapter.previewSrcDecision(
-          { requestId: src.requestId, decision: "APPROVE" },
+      if (scenarioId === "SW-14") {
+        const selfAppPrev = swAdapter.previewShiftSwapDecision({ requestId: sw.requestId, decision: "APPROVE" }, cht);
+        const selfRejPrev = swAdapter.previewShiftSwapDecision({ requestId: sw.requestId, decision: "REJECT" }, cht);
+        const selfAppCommit = swAdapter.commitShiftSwapDecision(
+          {
+            requestId: sw.requestId,
+            decision: "APPROVE",
+            expectedVersion: sw.version,
+            expectedSourceAssignmentId: sw.sourceAssignmentId,
+            expectedRecipientEmployeeId: sw.recipientEmployeeId,
+            previewToken: "FORGED",
+          },
           cht
         );
-        check(prev.ok, "Xem trước duyệt hủy đăng ký ca");
+        const selfRejCommit = swAdapter.commitShiftSwapDecision(
+          {
+            requestId: sw.requestId,
+            decision: "REJECT",
+            expectedVersion: sw.version,
+            expectedSourceAssignmentId: sw.sourceAssignmentId,
+            expectedRecipientEmployeeId: sw.recipientEmployeeId,
+            previewToken: "FORGED",
+            managerNote: "Tự từ chối đơn của chính mình",
+          },
+          cht
+        );
+        assertDeep(
+          "REASON_CODE",
+          "Chặn CHT tự duyệt & tự từ chối đơn đổi ca của chính mình (Preview & Commit boundary)",
+          "422 SELF_APPROVAL_FORBIDDEN (cả 4 lệnh)",
+          `${selfAppPrev.ok ? "200" : selfAppPrev.code}|${selfRejPrev.ok ? "200" : selfRejPrev.code}|${selfAppCommit.ok ? "200" : selfAppCommit.code}|${selfRejCommit.ok ? "200" : selfRejCommit.code}`,
+          !selfAppPrev.ok &&
+            selfAppPrev.httpStatus === 422 &&
+            selfAppPrev.code === "SELF_APPROVAL_FORBIDDEN" &&
+            !selfRejPrev.ok &&
+            selfRejPrev.httpStatus === 422 &&
+            selfRejPrev.code === "SELF_APPROVAL_FORBIDDEN" &&
+            !selfAppCommit.ok &&
+            selfAppCommit.httpStatus === 422 &&
+            selfAppCommit.code === "SELF_APPROVAL_FORBIDDEN" &&
+            !selfRejCommit.ok &&
+            selfRejCommit.httpStatus === 422 &&
+            selfRejCommit.code === "SELF_APPROVAL_FORBIDDEN"
+        );
+        assertDeep(
+          "USER_MESSAGE_VI",
+          "[SW-14] Thông điệp định hướng xử lý bởi cấp quản lý có thẩm quyền",
+          "Yêu cầu của bạn cần được cấp quản lý có thẩm quyền xử lý.",
+          selfAppPrev.ok ? "" : selfAppPrev.message,
+          !selfAppPrev.ok &&
+            selfAppPrev.message.includes(
+              "Yêu cầu của bạn cần được cấp quản lý có thẩm quyền xử lý."
+            )
+        );
+        const roRes = swAdapter.previewShiftSwapDecision({ requestId: sw.requestId, decision: "APPROVE" }, tkOnly);
+        assertDeep("SCOPE_ISOLATION", "Chặn QL chỉ có quyền chấm công", "403 FORBIDDEN_SHIFT_SWAP_APPROVE", roRes.ok ? "200 OK" : `${roRes.httpStatus} ${roRes.code}`, !roRes.ok && roRes.httpStatus === 403);
+        const outRes = swAdapter.getShiftSwapDetail(sw.requestId, outScope);
+        assertDeep("SCOPE_ISOLATION", "Chặn CHT ngoài phạm vi chi nhánh", "403 OUT_OF_DATA_SCOPE", outRes.ok ? "200 OK" : `${outRes.httpStatus} ${outRes.code}`, !outRes.ok && outRes.httpStatus === 403 && outRes.code === "OUT_OF_DATA_SCOPE");
+        assertDeep("MUTATION_GUARD", "Không biến đổi dữ liệu sau các thao tác bị chặn", `${statusBefore}|${ownerBefore}`, `${sw.status}|${asgBefore.employeeId}`, sw.status === statusBefore && asgBefore.employeeId === ownerBefore);
+        return finish("EXPECTED_GUARD_PASS", "SW-14 chặn đúng tự duyệt/tự từ chối (422 tại preview & commit), sai quyền (403) và ngoài phạm vi (403).", sw.requestId);
+      }
+
+      if (scenarioId === "SW-15") {
+        const det = swAdapter.getShiftSwapDetail(sw.requestId, cht);
+        assertDeep(
+          "CONTRACT_BOUNDARY",
+          "[SW-15] Không tạo dữ liệu giả cho ca đối ứng khi hợp đồng hai chiều chưa hoàn thiện",
+          "TWO_WAY_EXCHANGE | counterpartShift=null | counterpartAssignment=null",
+          det.ok
+            ? `${det.data.request.swapMode} | counterpartShift=${det.data.counterpartShift ? "SET" : "null"} | counterpartAssignment=${det.data.counterpartAssignment ? "SET" : "null"}`
+            : det.code,
+          Boolean(
+            det.ok &&
+              det.data.request.swapMode === "TWO_WAY_EXCHANGE" &&
+              det.data.counterpartShift === null &&
+              det.data.counterpartAssignment === null
+          )
+        );
+        const prev = swAdapter.previewShiftSwapDecision({ requestId: sw.requestId, decision: "APPROVE" }, cht);
+        const directApprove = swAdapter.commitShiftSwapDecision(
+          {
+            requestId: sw.requestId,
+            decision: "APPROVE",
+            expectedVersion: sw.version,
+            expectedSourceAssignmentId: sw.sourceAssignmentId,
+            expectedRecipientEmployeeId: sw.recipientEmployeeId,
+            previewToken: "FORGED",
+          },
+          cht
+        );
+        assertDeep(
+          "CONTRACT_BOUNDARY",
+          "Chặn an toàn hoán đổi hai chiều khi chưa có contract (Preview & Commit boundary)",
+          "422 TWO_WAY_SWAP_CONTRACT_PENDING",
+          `${prev.ok ? "200" : `${prev.httpStatus} ${prev.code}`} | ${directApprove.ok ? "200" : `${directApprove.httpStatus} ${directApprove.code}`}`,
+          !prev.ok &&
+            prev.httpStatus === 422 &&
+            prev.code === "TWO_WAY_SWAP_CONTRACT_PENDING" &&
+            !directApprove.ok &&
+            directApprove.httpStatus === 422 &&
+            directApprove.code === "TWO_WAY_SWAP_CONTRACT_PENDING"
+        );
+        assertDeep("MUTATION_GUARD", "Không biến đổi chủ sở hữu ca nguồn hoặc ca đối ứng", `${statusBefore}|${ownerBefore}`, `${sw.status}|${asgBefore.employeeId}`, sw.status === statusBefore && asgBefore.employeeId === ownerBefore);
+
+        // Isolated Reject check for SW-15: must close cleanly with "Không thực hiện đổi ca" & 0 assignment mutation
+        const rejStore15 = new MultiDomainOperationalStore();
+        const rejAdp15 = new LocalDemoShiftSwapApprovalAdapter(rejStore15);
+        const rejPrev15 = rejAdp15.previewShiftSwapDecision({ requestId: sw.requestId, decision: "REJECT" }, cht);
+        if (rejPrev15.ok) {
+          const rejCom15 = rejAdp15.commitShiftSwapDecision(
+            {
+              requestId: sw.requestId,
+              decision: "REJECT",
+              expectedVersion: rejPrev15.data.expectedVersion,
+              expectedSourceAssignmentId: rejPrev15.data.expectedSourceAssignmentId,
+              expectedRecipientEmployeeId: rejPrev15.data.expectedRecipientEmployeeId,
+              previewToken: rejPrev15.data.previewToken,
+              managerNote: "Từ chối do đổi ca hai chiều chưa mở hỗ trợ",
+            },
+            cht
+          );
+          assertDeep(
+            "STATE_TRANSITION",
+            "[SW-15] Nhánh Từ chối đóng đơn sạch với ngữ nghĩa Không thực hiện đổi ca & giữ nguyên phân công",
+            `REJECTED|owner=${ownerBefore}`,
+            rejCom15.ok
+              ? `${rejCom15.data.request.status}|owner=${rejCom15.data.actualShiftOwner?.employeeId ?? "NONE"}`
+              : rejCom15.code,
+            Boolean(
+              rejCom15.ok &&
+                rejCom15.data.request.status === "REJECTED" &&
+                rejCom15.data.actualShiftOwner?.employeeId === ownerBefore &&
+                rejCom15.data.request.auditTrail[
+                  rejCom15.data.request.auditTrail.length - 1
+                ]?.detailVi.includes("Không thực hiện đổi ca")
+            )
+          );
+        }
+        return finish(
+          "CONTRACT_PENDING_GUARD_PASS",
+          "Chốt chặn đã được kiểm chứng. Luồng đổi ca hai chiều chưa có contract hoàn chỉnh (TWO_WAY_SWAP_CONTRACT_PENDING).",
+          sw.requestId,
+          "Luồng đổi ca hai chiều chưa có contract hoàn chỉnh."
+        );
+      }
+
+      if (scenarioId === "SW-17") {
+        const detLocked = swAdapter.getShiftSwapDetail(sw.requestId, cht);
+        assertDeep(
+          "STATE_TRANSITION",
+          "[SW-F17] Kỳ công khóa ở chế độ chỉ đọc (WAITING_MANAGER, canManagerAct=false, đúng thông điệp khóa kỳ công)",
+          "WAITING_MANAGER|LOCKED|canAct=false|lockedPeriodMsg",
+          detLocked.ok
+            ? `${detLocked.data.request.status}|${detLocked.data.shift.payrollPeriodStatus}|canAct=${detLocked.data.canManagerAct}|msg=${detLocked.data.actionBlockReasonVi ?? "NONE"}`
+            : detLocked.code,
+          Boolean(
+            detLocked.ok &&
+              detLocked.data.request.status === "WAITING_MANAGER" &&
+              detLocked.data.shift.payrollPeriodStatus === "LOCKED" &&
+              detLocked.data.canManagerAct === false &&
+              (detLocked.data.actionBlockReasonVi ?? "").includes(
+                "Kỳ công T10/2026 đã khóa sổ. Bạn chỉ có thể xem thông tin, không thể duyệt hoặc từ chối yêu cầu này."
+              )
+          )
+        );
+        const prevApp = swAdapter.previewShiftSwapDecision(
+          { requestId: sw.requestId, decision: "APPROVE" },
+          cht
+        );
+        const prevRej = swAdapter.previewShiftSwapDecision(
+          { requestId: sw.requestId, decision: "REJECT" },
+          cht
+        );
+        assertDeep(
+          "REASON_CODE",
+          "Chặn Xem trước Duyệt đổi ca thuộc kỳ công đã khóa",
+          "422 PAYROLL_PERIOD_LOCKED",
+          prevApp.ok ? "200 OK" : `${prevApp.httpStatus} ${prevApp.code}`,
+          !prevApp.ok &&
+            prevApp.httpStatus === 422 &&
+            prevApp.code === "PAYROLL_PERIOD_LOCKED"
+        );
+        assertDeep(
+          "REASON_CODE",
+          "Chặn Xem trước Từ chối đổi ca thuộc kỳ công đã khóa",
+          "422 PAYROLL_PERIOD_LOCKED",
+          prevRej.ok ? "200 OK" : `${prevRej.httpStatus} ${prevRej.code}`,
+          !prevRej.ok &&
+            prevRej.httpStatus === 422 &&
+            prevRej.code === "PAYROLL_PERIOD_LOCKED"
+        );
+
+        // Commit-boundary direct enforcement (bypassing UI) for BOTH Approve and Reject
+        const comApp = swAdapter.commitShiftSwapDecision(
+          {
+            requestId: sw.requestId,
+            decision: "APPROVE",
+            expectedVersion: sw.version,
+            expectedSourceAssignmentId: sw.sourceAssignmentId,
+            expectedRecipientEmployeeId: sw.recipientEmployeeId,
+            previewToken: "FORGED_LOCKED_APPROVE",
+          },
+          cht
+        );
+        const comRej = swAdapter.commitShiftSwapDecision(
+          {
+            requestId: sw.requestId,
+            decision: "REJECT",
+            expectedVersion: sw.version,
+            expectedSourceAssignmentId: sw.sourceAssignmentId,
+            expectedRecipientEmployeeId: sw.recipientEmployeeId,
+            previewToken: "FORGED_LOCKED_REJECT",
+            managerNote: "Cố tình từ chối khi kỳ công đã khóa",
+          },
+          cht
+        );
+        assertDeep(
+          "REASON_CODE",
+          "[SW-F17] Chặn trực tiếp tại commit boundary cho cả APPROVE & REJECT trên kỳ công khóa",
+          "422 PAYROLL_PERIOD_LOCKED (APPROVE & REJECT)",
+          `${comApp.ok ? "200" : `${comApp.httpStatus} ${comApp.code}`} | ${comRej.ok ? "200" : `${comRej.httpStatus} ${comRej.code}`}`,
+          !comApp.ok &&
+            comApp.httpStatus === 422 &&
+            comApp.code === "PAYROLL_PERIOD_LOCKED" &&
+            !comRej.ok &&
+            comRej.httpStatus === 422 &&
+            comRej.code === "PAYROLL_PERIOD_LOCKED"
+        );
+
+        // Mid-confirmation period lock simulation: preview while OPEN -> period locks -> commit blocked
+        const midLockStore = new MultiDomainOperationalStore();
+        const midLockAdapter = new LocalDemoShiftSwapApprovalAdapter(midLockStore);
+        const midSw = midLockStore.state.shiftSwaps.find(
+          (x) => x.requestId === "SW-REQ-001"
+        )!;
+        const midShift = midLockStore.state.shifts.find(
+          (s) => s.shiftInstanceId === midSw.shiftInstanceId
+        )!;
+        const midAsg = midLockStore.state.assignments.find(
+          (a) => a.assignmentId === midSw.sourceAssignmentId
+        )!;
+        const midOwnerBefore = midAsg.employeeId;
+        const midAuditBefore = midSw.auditTrail.length;
+        const openPrevApp = midLockAdapter.previewShiftSwapDecision(
+          { requestId: midSw.requestId, decision: "APPROVE" },
+          cht
+        );
+        const openPrevRej = midLockAdapter.previewShiftSwapDecision(
+          { requestId: midSw.requestId, decision: "REJECT" },
+          cht
+        );
+        // Lock the payroll period AFTER manager opened Confirmation Bottom Sheet
+        midShift.payrollPeriodStatus = "LOCKED";
+        const midCommitApp = openPrevApp.ok
+          ? midLockAdapter.commitShiftSwapDecision(
+              {
+                requestId: midSw.requestId,
+                decision: "APPROVE",
+                expectedVersion: openPrevApp.data.expectedVersion,
+                expectedSourceAssignmentId:
+                  openPrevApp.data.expectedSourceAssignmentId,
+                expectedRecipientEmployeeId:
+                  openPrevApp.data.expectedRecipientEmployeeId,
+                previewToken: openPrevApp.data.previewToken,
+              },
+              cht
+            )
+          : openPrevApp;
+        const midCommitRej = openPrevRej.ok
+          ? midLockAdapter.commitShiftSwapDecision(
+              {
+                requestId: midSw.requestId,
+                decision: "REJECT",
+                expectedVersion: openPrevRej.data.expectedVersion,
+                expectedSourceAssignmentId:
+                  openPrevRej.data.expectedSourceAssignmentId,
+                expectedRecipientEmployeeId:
+                  openPrevRej.data.expectedRecipientEmployeeId,
+                previewToken: openPrevRej.data.previewToken,
+                managerNote: "Lý do từ chối khi kỳ công vừa bị khóa",
+              },
+              cht
+            )
+          : openPrevRej;
+        assertDeep(
+          "REASON_CODE",
+          "[SW-F17] Kỳ công bị khóa sau khi đã mở Confirmation Bottom Sheet phải chặn tại commit boundary (0 đột biến)",
+          "422 PAYROLL_PERIOD_LOCKED|WAITING_MANAGER|0 audit added",
+          `${midCommitApp.ok ? "200" : `${midCommitApp.httpStatus} ${midCommitApp.code}`}|${midCommitRej.ok ? "200" : `${midCommitRej.httpStatus} ${midCommitRej.code}`}|${midSw.status}|auditDelta=${midSw.auditTrail.length - midAuditBefore}`,
+          !midCommitApp.ok &&
+            midCommitApp.httpStatus === 422 &&
+            midCommitApp.code === "PAYROLL_PERIOD_LOCKED" &&
+            !midCommitRej.ok &&
+            midCommitRej.httpStatus === 422 &&
+            midCommitRej.code === "PAYROLL_PERIOD_LOCKED" &&
+            midSw.status === "WAITING_MANAGER" &&
+            midAsg.employeeId === midOwnerBefore &&
+            midSw.auditTrail.length === midAuditBefore
+        );
+
+        assertDeep(
+          "MUTATION_GUARD",
+          "Không biến đổi trạng thái, phân công hay lịch sử kiểm toán trên SW-17",
+          `${statusBefore}|${ownerBefore}|audit=${auditLenBefore}`,
+          `${sw.status}|${asgBefore.employeeId}|audit=${sw.auditTrail.length}`,
+          sw.status === statusBefore &&
+            asgBefore.employeeId === ownerBefore &&
+            sw.auditTrail.length === auditLenBefore
+        );
+        return finish(
+          "EXPECTED_GUARD_PASS",
+          "SW-17 chặn tuyệt đối 422 PAYROLL_PERIOD_LOCKED tại cả preview, commit và khóa kỳ công giữa chừng (chế độ chỉ đọc).",
+          sw.requestId
+        );
+      }
+    }
+
+    // ------------------------------------------------------------------------
+    // 3. SHIFT REGISTRATION CANCELLATION (SRC-01..SRC-18)
+    // ------------------------------------------------------------------------
+    if (scenarioId.startsWith("SRC-")) {
+      const src = isoStore.state.srcRequests.find((x) => x.scenarioCode === scenarioId)!;
+      isoStore.ensureBaselineCaptured(src.requestId);
+      const sh = isoStore.state.shifts.find((s) => s.shiftInstanceId === src.shiftInstanceId)!;
+      const reg = isoStore.state.registrations.find((r) => r.registrationId === src.registrationId)!;
+      const slotsBefore = sh.skillQuotas[src.requestedSkillTagId].availableSlots;
+      const cashierBefore = sh.skillQuotas.CASHIER.availableSlots;
+
+      if (["SRC-01", "SRC-02", "SRC-09", "SRC-10", "SRC-14"].includes(scenarioId)) {
+        const prev = srcAdapter.previewSrcDecision({ requestId: src.requestId, decision: "APPROVE" }, cht);
+        assertDeep("HTTP_STATUS", "Xem trước duyệt hủy đăng ký ca", "200 OK", prev.ok ? "200 OK" : prev.code, prev.ok);
         if (prev.ok) {
           const com = srcAdapter.commitSrcDecision(
             {
@@ -1429,29 +2233,23 @@ export function executeIsolatedQcScenarioVerification(
             },
             cht
           );
-          check(com.ok && com.data.request.status === "APPROVED", "Trạng thái -> APPROVED");
-          check(
-            com.ok && com.data.shift.publishState === "PENDING_APPROVAL",
-            "Ca giữ nguyên PENDING_APPROVAL"
-          );
-          if (scenarioId === "SRC-09" && com.ok) {
-            check(
-              com.data.skillBucket.availableSlots === slotsBefore,
-              "Nhân viên Thử việc KHÔNG tăng slot trống chính thức"
-            );
-          } else if (com.ok) {
-            check(
-              com.data.skillBucket.availableSlots === slotsBefore + 1,
-              "Nhân viên Chính thức tăng +1 slot trống đúng kỹ năng"
-            );
+          assertDeep("STATE_TRANSITION", "Yêu cầu SRC -> APPROVED & Đăng ký -> REJECTED", "APPROVED|REJECTED", com.ok ? `${com.data.request.status}|${com.data.registration.status}` : "ERR", com.ok && com.data.request.status === "APPROVED" && com.data.registration.status === "REJECTED");
+          assertDeep("MUTATION_GUARD", "ShiftInstance giữ nguyên PENDING_APPROVAL", "PENDING_APPROVAL", com.ok ? com.data.shift.publishState : "ERR", com.ok && com.data.shift.publishState === "PENDING_APPROVAL");
+          const expectedSlots = scenarioId === "SRC-09" ? slotsBefore : slotsBefore + 1;
+          assertDeep("STATE_TRANSITION", "Định mức slot trống sau khi duyệt hủy", String(expectedSlots), com.ok ? String(com.data.skillBucket.availableSlots) : "ERR", com.ok && com.data.skillBucket.availableSlots === expectedSlots);
+          if (scenarioId === "SRC-10") {
+            assertDeep("MUTATION_GUARD", "Cô lập slot kỹ năng khác (Thu ngân giữ nguyên)", String(cashierBefore), String(sh.skillQuotas.CASHIER.availableSlots), sh.skillQuotas.CASHIER.availableSlots === cashierBefore);
+          }
+          if (scenarioId === "SRC-14") {
+            assertDeep("MUTATION_GUARD", "Giữ nguyên recurringSeriesId của chuỗi định kỳ", "REC-SERIES-2026-Q4-09", reg.recurringSeriesId ?? "NULL", reg.recurringSeriesId === "REC-SERIES-2026-Q4-09");
           }
         }
-      } else if (scenarioId === "SRC-03") {
-        const prev = srcAdapter.previewSrcDecision(
-          { requestId: src.requestId, decision: "REJECT" },
-          cht
-        );
-        check(prev.ok, "Xem trước từ chối SRC");
+        return finish("EXECUTABLE_FULL_PATH_PASS", `Hoàn tất kiểm chứng duyệt hủy ĐK ca ${scenarioId}.`, src.requestId);
+      }
+
+      if (scenarioId === "SRC-03") {
+        const prev = srcAdapter.previewSrcDecision({ requestId: src.requestId, decision: "REJECT" }, cht);
+        assertDeep("HTTP_STATUS", "Xem trước từ chối SRC", "200 OK", prev.ok ? "200 OK" : prev.code, prev.ok);
         if (prev.ok) {
           const com = srcAdapter.commitSrcDecision(
             {
@@ -1465,26 +2263,37 @@ export function executeIsolatedQcScenarioVerification(
             },
             cht
           );
-          check(com.ok && com.data.request.status === "REJECTED", "Trạng thái -> REJECTED");
-          check(com.ok && com.data.registration.status === "PENDING", "Đăng ký giữ nguyên PENDING");
+          assertDeep("STATE_TRANSITION", "SRC -> REJECTED & Đăng ký giữ PENDING", "REJECTED|PENDING", com.ok ? `${com.data.request.status}|${com.data.registration.status}` : "ERR", com.ok && com.data.request.status === "REJECTED" && com.data.registration.status === "PENDING");
+          assertDeep("MUTATION_GUARD", "Slot trống giữ nguyên", String(slotsBefore), String(sh.skillQuotas[src.requestedSkillTagId].availableSlots), sh.skillQuotas[src.requestedSkillTagId].availableSlots === slotsBefore);
         }
-      } else if (["SRC-04", "SRC-05", "SRC-06", "SRC-07", "SRC-08"].includes(scenarioId)) {
+        return finish("EXPECTED_GUARD_PASS", "SRC-03 từ chối giữ nguyên đăng ký PENDING và định mức slot.", src.requestId);
+      }
+
+      if (["SRC-04", "SRC-05", "SRC-06", "SRC-07", "SRC-08"].includes(scenarioId)) {
         const det = srcAdapter.getSrcDetail(src.requestId, cht);
-        check(det.ok && !det.data.canManagerAct, "Bản ghi kết thúc chỉ đọc");
-      } else if (scenarioId === "SRC-11") {
-        const selfRes = srcAdapter.previewSrcDecision(
-          { requestId: src.requestId, decision: "APPROVE" },
-          cht
-        );
-        check(selfRes.ok === false && selfRes.httpStatus === 422, "Chặn tự duyệt");
-      } else if (scenarioId === "SRC-12") {
-        const prev = srcAdapter.previewSrcDecision(
-          { requestId: src.requestId, decision: "APPROVE" },
-          cht
-        );
-        check(prev.ok, "Mở xem trước v1");
-        const wd = srcAdapter.employeeWithdrawPendingSrc(src.requestId);
-        check(wd.ok && wd.data.status === "WITHDRAWN", "NV thu hồi thành công");
+        assertDeep("STATE_TRANSITION", "Bản ghi kết thúc chỉ đọc", "canManagerAct = false", det.ok ? `canManagerAct = ${det.data.canManagerAct}` : det.code, det.ok && !det.data.canManagerAct);
+        const prev = srcAdapter.previewSrcDecision({ requestId: src.requestId, decision: "APPROVE" }, cht);
+        assertDeep("REASON_CODE", "Chặn xử lý lại bản ghi đã kết thúc", "409 SRC_ALREADY_TERMINAL", prev.ok ? "200 OK" : `${prev.httpStatus} ${prev.code}`, !prev.ok && prev.httpStatus === 409 && prev.code === "SRC_ALREADY_TERMINAL");
+        assertDeep("MUTATION_GUARD", "Slot trống không thay đổi", String(slotsBefore), String(sh.skillQuotas[src.requestedSkillTagId].availableSlots), sh.skillQuotas[src.requestedSkillTagId].availableSlots === slotsBefore);
+        return finish("EXPECTED_GUARD_PASS", `Bản ghi lịch sử/kết thúc ${scenarioId} chặn 409 SRC_ALREADY_TERMINAL đúng chuẩn.`, src.requestId);
+      }
+
+      if (scenarioId === "SRC-11") {
+        const selfRes = srcAdapter.previewSrcDecision({ requestId: src.requestId, decision: "APPROVE" }, cht);
+        assertDeep("REASON_CODE", "Chặn CHT tự duyệt SRC của chính mình", "422 SELF_APPROVAL_FORBIDDEN", selfRes.ok ? "200 OK" : `${selfRes.httpStatus} ${selfRes.code}`, !selfRes.ok && selfRes.httpStatus === 422 && selfRes.code === "SELF_APPROVAL_FORBIDDEN");
+        const roRes = srcAdapter.previewSrcDecision({ requestId: src.requestId, decision: "APPROVE" }, tkOnly);
+        assertDeep("SCOPE_ISOLATION", "Chặn QL chỉ có quyền chấm công", "403 FORBIDDEN_SRC_APPROVE", roRes.ok ? "200 OK" : `${roRes.httpStatus} ${roRes.code}`, !roRes.ok && roRes.httpStatus === 403);
+        const outRes = srcAdapter.getSrcDetail(src.requestId, outScope);
+        assertDeep("SCOPE_ISOLATION", "Chặn CHT ngoài phạm vi chi nhánh", "403 OUT_OF_DATA_SCOPE", outRes.ok ? "200 OK" : `${outRes.httpStatus} ${outRes.code}`, !outRes.ok && outRes.httpStatus === 403 && outRes.code === "OUT_OF_DATA_SCOPE");
+        assertDeep("MUTATION_GUARD", "Slot và trạng thái không biến đổi", `PENDING|${slotsBefore}`, `${src.status}|${sh.skillQuotas[src.requestedSkillTagId].availableSlots}`, src.status === "PENDING" && sh.skillQuotas[src.requestedSkillTagId].availableSlots === slotsBefore);
+        return finish("EXPECTED_GUARD_PASS", "SRC-11 chặn tự duyệt (422), sai quyền (403) và ngoài phạm vi (403).", src.requestId);
+      }
+
+      if (scenarioId === "SRC-12") {
+        const prev = srcAdapter.previewSrcDecision({ requestId: src.requestId, decision: "APPROVE" }, cht);
+        assertDeep("HTTP_STATUS", "Mở xem trước v1", "200 OK", prev.ok ? "200 OK" : prev.code, prev.ok);
+        const wd = srcAdapter.employeeWithdrawPendingSrc(src.requestId, src.employeeId);
+        assertDeep("STATE_TRANSITION", "Nhân viên thu hồi thành WITHDRAWN", "WITHDRAWN", wd.ok ? wd.data.status : wd.code, wd.ok && wd.data.status === "WITHDRAWN");
         if (prev.ok) {
           const com = srcAdapter.commitSrcDecision(
             {
@@ -1497,14 +2306,15 @@ export function executeIsolatedQcScenarioVerification(
             },
             cht
           );
-          check(com.ok === false && com.httpStatus === 409, "Chặn Quản lý duyệt đè sau khi NV thu hồi");
+          assertDeep("REASON_CODE", "Chặn Quản lý commit sau khi NV thu hồi", "409 STALE_VERSION_CONFLICT", com.ok ? "200 OK" : `${com.httpStatus} ${com.code}`, !com.ok && com.httpStatus === 409 && com.code === "STALE_VERSION_CONFLICT");
+          assertDeep("MUTATION_GUARD", "Giữ nguyên WITHDRAWN, đăng ký PENDING & slot không đổi", `WITHDRAWN|PENDING|${slotsBefore}`, `${src.status}|${reg.status}|${sh.skillQuotas[src.requestedSkillTagId].availableSlots}`, src.status === "WITHDRAWN" && reg.status === "PENDING" && sh.skillQuotas[src.requestedSkillTagId].availableSlots === slotsBefore);
         }
-      } else if (scenarioId === "SRC-13") {
-        const prev = srcAdapter.previewSrcDecision(
-          { requestId: src.requestId, decision: "APPROVE" },
-          cht
-        );
-        check(prev.ok, "Mở xem trước v1");
+        return finish("EXPECTED_GUARD_PASS", "SRC-12 chặn 409 khi NV đã thu hồi trước thời điểm Quản lý xác nhận.", src.requestId);
+      }
+
+      if (scenarioId === "SRC-13") {
+        const prev = srcAdapter.previewSrcDecision({ requestId: src.requestId, decision: "APPROVE" }, cht);
+        assertDeep("HTTP_STATUS", "Mở xem trước v1", "200 OK", prev.ok ? "200 OK" : prev.code, prev.ok);
         srcAdapter.systemPublishShiftAndAutoCloseSrc(src.shiftInstanceId);
         if (prev.ok) {
           const com = srcAdapter.commitSrcDecision(
@@ -1518,40 +2328,96 @@ export function executeIsolatedQcScenarioVerification(
             },
             cht
           );
-          check(com.ok === false && com.httpStatus === 409, "Chặn Quản lý duyệt sau khi ca đã PUBLISHED");
+          assertDeep("REASON_CODE", "Chặn Quản lý commit sau khi ca PUBLISHED", "409 STALE_VERSION_CONFLICT", com.ok ? "200 OK" : `${com.httpStatus} ${com.code}`, !com.ok && com.httpStatus === 409 && com.code === "STALE_VERSION_CONFLICT");
+          assertDeep("MUTATION_GUARD", "Giữ nguyên AUTO_REJECTED & PUBLISHED", "AUTO_REJECTED|PUBLISHED", `${src.status}|${sh.publishState}`, src.status === "AUTO_REJECTED" && sh.publishState === "PUBLISHED");
         }
-      } else if (scenarioId === "SRC-15") {
-        const dup = srcAdapter.submitEmployeeSrcRequest({
-          registrationId: src.registrationId,
-          reason: "Gửi trùng",
-        });
-        check(dup.ok === false && dup.httpStatus === 409, "Chặn gửi trùng khi đang có yêu cầu PENDING");
-        srcAdapter.employeeWithdrawPendingSrc(src.requestId);
-        const resub = srcAdapter.submitEmployeeSrcRequest({
-          registrationId: src.registrationId,
-          reason: "Gửi lại sau thu hồi",
-        });
-        check(
-          resub.ok && resub.data.requestId !== src.requestId,
-          "Gửi lại sau thu hồi sinh Mã yêu cầu hoàn toàn mới"
-        );
+        return finish("EXPECTED_GUARD_PASS", "SRC-13 tự động đóng AUTO_REJECTED khi ca PUBLISHED và chặn commit muộn 409.", src.requestId);
       }
 
-      return {
-        scenarioId,
-        passed: true,
-        executionClass: "ADAPTER_INTEGRATION",
-        executedAtDisplay: nowVi,
-        summaryVi: `Hoàn tất kiểm chứng ${scenarioId} (${assertions} chốt kiểm tra đạt 100%).`,
-        assertionsChecked: assertions,
-        diffRows: isoStore.getBeforeAfterDiffRows(src.requestId),
-      };
+      if (scenarioId === "SRC-15") {
+        const dup = srcAdapter.submitEmployeeSrcRequest({ registrationId: src.registrationId, reason: "Gửi trùng" });
+        assertDeep("REASON_CODE", "Chặn gửi trùng SRC khi đang có đơn PENDING", "409 DUPLICATE_PENDING_SRC", dup.ok ? "200 OK" : `${dup.httpStatus} ${dup.code}`, !dup.ok && dup.httpStatus === 409 && dup.code === "DUPLICATE_PENDING_SRC");
+        srcAdapter.employeeWithdrawPendingSrc(src.requestId, src.employeeId);
+        const resub = srcAdapter.submitEmployeeSrcRequest({ registrationId: src.registrationId, reason: "Gửi lại sau thu hồi" });
+        assertDeep("STATE_TRANSITION", "Gửi lại sau thu hồi cấp Mã yêu cầu mới", `Khác ${src.requestId}`, resub.ok ? resub.data.requestId : "ERR", resub.ok && resub.data.requestId !== src.requestId && resub.data.previousWithdrawnRequestId === src.requestId);
+        return finish("EXPECTED_GUARD_PASS", "SRC-15 chặn gửi trùng 409 và cấp Mã yêu cầu mới sau khi thu hồi.", src.requestId);
+      }
+
+      if (scenarioId === "SRC-16") {
+        const res = srcAdapter.systemRejectRegistrationAndAutoCloseSrc(src.registrationId);
+        const closedCount = res.ok ? res.data.closedSrcIds.length : -1;
+        assertDeep("STATE_TRANSITION", "Từ chối xếp lịch tự động đóng SRC sang AUTO_REJECTED", "closedCount = 1, AUTO_REJECTED", `closedCount = ${closedCount}, ${src.status}`, res.ok && closedCount === 1 && src.status === "AUTO_REJECTED");
+        assertDeep("MUTATION_GUARD", "Hoàn slot đúng 1 lần (không hoàn kép)", String(slotsBefore + 1), String(sh.skillQuotas[src.requestedSkillTagId].availableSlots), sh.skillQuotas[src.requestedSkillTagId].availableSlots === slotsBefore + 1);
+        return finish("EXPECTED_GUARD_PASS", "SRC-16 tự động đóng SRC khi đăng ký bị từ chối trực tiếp mà không cộng kép slot.", src.requestId);
+      }
+
+      if (scenarioId === "SRC-17") {
+        const wrongOwner = srcAdapter.employeeWithdrawPendingSrc(src.requestId, "EMP-B01");
+        assertDeep("REASON_CODE", "Chặn nhân viên khác thu hồi hộ", "403 CANCEL_WITHDRAW_NOT_OWNER", wrongOwner.ok ? "200 OK" : `${wrongOwner.httpStatus} ${wrongOwner.code}`, !wrongOwner.ok && wrongOwner.httpStatus === 403 && wrongOwner.code === "CANCEL_WITHDRAW_NOT_OWNER");
+        const alreadyProc = srcAdapter.employeeWithdrawPendingSrc("SRC-REQ-004", "EMP-A01");
+        assertDeep("REASON_CODE", "Chặn thu hồi yêu cầu đã xử lý", "409 CANCEL_WITHDRAW_ALREADY_PROCESSED", alreadyProc.ok ? "200 OK" : `${alreadyProc.httpStatus} ${alreadyProc.code}`, !alreadyProc.ok && alreadyProc.httpStatus === 409 && alreadyProc.code === "CANCEL_WITHDRAW_ALREADY_PROCESSED");
+        const okWd = srcAdapter.employeeWithdrawPendingSrc(src.requestId, "EMP-A01");
+        assertDeep("STATE_TRANSITION", "Chính chủ thu hồi thành công & ghi nhận withdrawnBy", "WITHDRAWN|EMP-A01", okWd.ok ? `${okWd.data.status}|${okWd.data.withdrawnByEmployeeId}` : "ERR", okWd.ok && okWd.data.status === "WITHDRAWN" && okWd.data.withdrawnByEmployeeId === "EMP-A01" && Boolean(okWd.data.withdrawnAtDisplay));
+        const repeatWd = srcAdapter.employeeWithdrawPendingSrc(src.requestId, "EMP-A01");
+        assertDeep("REASON_CODE", "Chặn thu hồi lặp lại đơn đã WITHDRAWN", "409 CANCEL_WITHDRAW_ONLY_PENDING", repeatWd.ok ? "200 OK" : `${repeatWd.httpStatus} ${repeatWd.code}`, !repeatWd.ok && repeatWd.httpStatus === 409 && repeatWd.code === "CANCEL_WITHDRAW_ONLY_PENDING");
+        assertDeep("MUTATION_GUARD", "Đăng ký gốc vẫn PENDING và slot không đổi", `PENDING|${slotsBefore}`, `${reg.status}|${sh.skillQuotas[src.requestedSkillTagId].availableSlots}`, reg.status === "PENDING" && sh.skillQuotas[src.requestedSkillTagId].availableSlots === slotsBefore);
+        return finish("EXPECTED_GUARD_PASS", "SRC-17 kiểm chứng đầy đủ VAL-SRC-WD-01..05 (403/409/metadata thu hồi).", src.requestId);
+      }
+
+      if (scenarioId === "SRC-18") {
+        const prev = srcAdapter.previewSrcDecision({ requestId: src.requestId, decision: "APPROVE" }, cht);
+        assertDeep("HTTP_STATUS", "Mở xem trước SRC-18", "200 OK", prev.ok ? "200 OK" : prev.code, prev.ok);
+        if (prev.ok) {
+          const midTxFail = srcAdapter.commitSrcDecision(
+            {
+              requestId: src.requestId,
+              decision: "APPROVE",
+              expectedVersion: prev.data.expectedVersion,
+              expectedRegistrationId: prev.data.expectedRegistrationId,
+              expectedShiftInstanceId: prev.data.expectedShiftInstanceId,
+              previewToken: prev.data.previewToken,
+            },
+            cht,
+            { simulateMidTransactionFailure: true }
+          );
+          assertDeep("REASON_CODE", "Lỗi giữa giao dịch kích hoạt rollback nguyên tử", "409 ATOMIC_PERSISTENCE_ROLLBACK", midTxFail.ok ? "200 OK" : `${midTxFail.httpStatus} ${midTxFail.code}`, !midTxFail.ok && midTxFail.httpStatus === 409 && midTxFail.code === "ATOMIC_PERSISTENCE_ROLLBACK");
+          assertDeep("MUTATION_GUARD", "Trạng thái & slot nguyên vẹn sau rollback", `PENDING|PENDING|${slotsBefore}`, `${src.status}|${reg.status}|${sh.skillQuotas[src.requestedSkillTagId].availableSlots}`, src.status === "PENDING" && reg.status === "PENDING" && sh.skillQuotas[src.requestedSkillTagId].availableSlots === slotsBefore);
+
+          const okNotifyFail = srcAdapter.commitSrcDecision(
+            {
+              requestId: src.requestId,
+              decision: "APPROVE",
+              expectedVersion: prev.data.expectedVersion,
+              expectedRegistrationId: prev.data.expectedRegistrationId,
+              expectedShiftInstanceId: prev.data.expectedShiftInstanceId,
+              previewToken: prev.data.previewToken,
+            },
+            cht,
+            { simulatePostCommitNotificationFailure: true }
+          );
+          assertDeep("STATE_TRANSITION", "Lỗi thông báo sau commit KHÔNG làm rollback quyết định đã lưu", "APPROVED|FAILED_LOGGED", okNotifyFail.ok ? `${okNotifyFail.data.request.status}|${okNotifyFail.data.request.postCommitNotificationStatus}` : "ERR", okNotifyFail.ok && okNotifyFail.data.request.status === "APPROVED" && okNotifyFail.data.request.postCommitNotificationStatus === "FAILED_LOGGED");
+
+          const lateConvert = srcAdapter.systemApproveRegistrationIntoAssignmentAndAutoCloseSrc(src.registrationId);
+          assertDeep("REASON_CODE", "Chặn chuyển đăng ký thành Assignment sau khi SRC đã APPROVED", "409 REGISTRATION_ALREADY_CANCELLED_BY_SRC", lateConvert.ok ? "200 OK" : `${lateConvert.httpStatus} ${lateConvert.code}`, !lateConvert.ok && lateConvert.httpStatus === 409 && lateConvert.code === "REGISTRATION_ALREADY_CANCELLED_BY_SRC");
+        }
+        return finish("EXECUTABLE_FULL_PATH_PASS", "SRC-18 kiểm chứng trọn vẹn AC-SRC-11, AC-SRC-14 (rollback nguyên tử) và AC-SRC-17 (cô lập thông báo).", src.requestId);
+      }
     }
 
+    // ------------------------------------------------------------------------
+    // 4. LEAVE REQUEST (LV-01..LV-28)
+    // ------------------------------------------------------------------------
     if (scenarioId.startsWith("LV-")) {
       const lv = isoStore.state.leaveRequests.find((x) => x.scenarioCode === scenarioId)!;
-      check(Boolean(lv), "Tồn tại bản ghi Đơn nghỉ phép");
       isoStore.ensureBaselineCaptured(lv.requestId);
+      const bal = isoStore.state.leaveBalances.find((b) => b.employeeId === lv.employeeId)!;
+      const availBefore = bal.availableThousandths;
+      const usedBefore = bal.approvedUsedThousandths;
+      const ledgerLenBefore = isoStore.state.leaveLedger.length;
+      const asg = lv.assignmentId
+        ? isoStore.state.assignments.find((a) => a.assignmentId === lv.assignmentId) ?? null
+        : null;
+      const asgStatusBefore = asg?.status ?? "NONE";
 
       if (
         [
@@ -1566,19 +2432,26 @@ export function executeIsolatedQcScenarioVerification(
           "LV-13",
           "LV-22",
           "LV-24",
+          "LV-25",
+          "LV-27",
         ].includes(scenarioId)
       ) {
-        const prev = lvAdapter.previewLeaveDecision(
-          { requestId: lv.requestId, decision: "APPROVE" },
-          cht
-        );
-        check(prev.ok, `Xem trước duyệt ${scenarioId} hợp lệ`);
+        if (scenarioId === "LV-25") {
+          assertDeep("STATE_TRANSITION", "Số dư khả dụng ban đầu = 0.0 ngày", "0", String(availBefore), availBefore === 0);
+        }
+        const historicalV1SnapBefore =
+          scenarioId === "LV-27"
+            ? JSON.stringify(
+                isoStore.state.leaveRequests.find((x) => x.requestId === "LV-SUP-10A")
+                  ?.calculationSnapshot
+              )
+            : "";
+
+        const prev = lvAdapter.previewLeaveDecision({ requestId: lv.requestId, decision: "APPROVE" }, cht);
+        assertDeep("HTTP_STATUS", `Xem trước duyệt ${scenarioId}`, "200 OK", prev.ok ? "200 OK" : `${prev.httpStatus} ${prev.code}`, prev.ok);
         if (prev.ok) {
-          if (scenarioId === "LV-11") {
-            check(
-              prev.data.additionalAnnualDebitThousandths === 0,
-              "Ca thứ 2 đạt trần ngày có AdditionalAnnualDebit = 0"
-            );
+          if (scenarioId === "LV-11" || scenarioId === "LV-25") {
+            assertDeep("STATE_TRANSITION", "Ca thứ 2 đạt trần ngày có AdditionalAnnualDebit = 0", "0", String(prev.data.additionalAnnualDebitThousandths), prev.data.additionalAnnualDebitThousandths === 0);
           }
           const com = lvAdapter.commitLeaveDecision(
             {
@@ -1590,33 +2463,103 @@ export function executeIsolatedQcScenarioVerification(
             },
             cht
           );
-          check(com.ok && com.data.request.status === "APPROVED", "Đơn -> APPROVED");
-          if (scenarioId === "LV-11" && com.ok) {
-            check(
-              com.data.assignment?.status === "REMOVED_BY_LEAVE",
-              "Vẫn thực thi gỡ phân công ca khi AdditionalAnnualDebit = 0"
-            );
+          assertDeep("STATE_TRANSITION", "Đơn nghỉ phép -> APPROVED", "APPROVED", com.ok ? com.data.request.status : com.code, com.ok && com.data.request.status === "APPROVED");
+          if (com.ok) {
+            if (lv.assignmentId) {
+              assertDeep(
+                "STATE_TRANSITION",
+                "Gỡ phân công ca sang REMOVED_BY_LEAVE (Roster Cleanup)",
+                "REMOVED_BY_LEAVE",
+                com.data.assignment?.status ?? "NULL",
+                com.data.assignment?.status === "REMOVED_BY_LEAVE"
+              );
+            }
+            if (lv.leaveType === "ANNUAL_LEAVE") {
+              const expectedUsed = usedBefore + prev.data.additionalAnnualDebitThousandths;
+              assertDeep(
+                "STATE_TRANSITION",
+                "Cập nhật quỹ phép năm đã sử dụng & ghi sổ cái",
+                `${expectedUsed}|ledger+1`,
+                `${bal.approvedUsedThousandths}|ledger+${isoStore.state.leaveLedger.length - ledgerLenBefore}`,
+                bal.approvedUsedThousandths === expectedUsed &&
+                  isoStore.state.leaveLedger.length === ledgerLenBefore + 1
+              );
+            } else {
+              assertDeep(
+                "MUTATION_GUARD",
+                "Nghỉ không lương (UNPAID) không trừ quỹ phép năm & không ghi bút toán trừ phép năm",
+                `${usedBefore}|${ledgerLenBefore}`,
+                `${bal.approvedUsedThousandths}|${isoStore.state.leaveLedger.length}`,
+                bal.approvedUsedThousandths === usedBefore &&
+                  isoStore.state.leaveLedger.length === ledgerLenBefore
+              );
+            }
           }
           if (scenarioId === "LV-22") {
-            const hit = isoStore.state.shiftSwaps.find(
-              (s) => s.requestId === "SW-LINK-LV22-HIT"
-            )!;
-            const safe = isoStore.state.shiftSwaps.find(
-              (s) => s.requestId === "SW-LINK-LV22-SAFE"
-            )!;
-            check(
-              hit.status === "INVALIDATED_BY_LEAVE" &&
-                safe.status === "WAITING_MANAGER",
-              "Chỉ đóng đổi ca trên đúng ca nghỉ, giữ nguyên đổi ca ca chiều"
+            const hit = isoStore.state.shiftSwaps.find((s) => s.requestId === "SW-LINK-LV22-HIT")!;
+            const safe = isoStore.state.shiftSwaps.find((s) => s.requestId === "SW-LINK-LV22-SAFE")!;
+            assertDeep("MUTATION_GUARD", "Đóng đổi ca đúng ca nghỉ & giữ nguyên đổi ca ca chiều", "INVALIDATED_BY_LEAVE|WAITING_MANAGER", `${hit.status}|${safe.status}`, hit.status === "INVALIDATED_BY_LEAVE" && safe.status === "WAITING_MANAGER");
+          }
+          if (scenarioId === "LV-27" && com.ok) {
+            const afterV1Snap = JSON.stringify(
+              isoStore.state.leaveRequests.find((x) => x.requestId === "LV-SUP-10A")
+                ?.calculationSnapshot
+            );
+            assertDeep("STATE_TRANSITION", "Đơn mới lưu snapshot theo chính sách LP-R2-2026-V2", "LP-R2-2026-V2", com.data.request.calculationSnapshot?.policyVersionId ?? "NULL", com.data.request.calculationSnapshot?.policyVersionId === "LP-R2-2026-V2");
+            assertDeep("MUTATION_GUARD", "Snapshot lịch sử V1 bất biến 100%", historicalV1SnapBefore, afterV1Snap, historicalV1SnapBefore === afterV1Snap);
+          }
+        }
+        return finish("EXECUTABLE_FULL_PATH_PASS", `Hoàn tất kiểm chứng duyệt nghỉ phép ${scenarioId} (${assertions} chốt kiểm tra đạt).`, lv.requestId);
+      }
+
+      if (scenarioId === "LV-26") {
+        // Order 1: A -> B -> C
+        for (const id of ["LV-REQ-026A", "LV-REQ-026B", "LV-REQ-026C"]) {
+          const p = lvAdapter.previewLeaveDecision({ requestId: id, decision: "APPROVE" }, cht);
+          assertDeep("HTTP_STATUS", `Xem trước ${id} (thứ tự thuận)`, "200 OK", p.ok ? "200 OK" : p.code, p.ok);
+          if (p.ok) {
+            const c = lvAdapter.commitLeaveDecision(
+              {
+                requestId: id,
+                decision: "APPROVE",
+                expectedVersion: p.data.expectedVersion,
+                expectedBucketSignature: p.data.expectedBucketSignature,
+                previewToken: p.data.previewToken,
+              },
+              cht
+            );
+            assertDeep("STATE_TRANSITION", `Duyệt ${id} thành công`, "APPROVED", c.ok ? c.data.request.status : c.code, c.ok && c.data.request.status === "APPROVED");
+          }
+        }
+        const usedForward = bal.approvedUsedThousandths;
+        assertDeep("STATE_TRANSITION", "Tổng phép tăng thêm của 3 ca 0.5 ngày bị chặn trần ở đúng 1.0 ngày (1000)", String(usedBefore + 1000), String(usedForward), usedForward === usedBefore + 1000);
+
+        // Order 2: C -> B -> A on second isolated store
+        const revStore = new MultiDomainOperationalStore();
+        const revAdapter = new LocalDemoLeaveApprovalAdapter(revStore);
+        for (const id of ["LV-REQ-026C", "LV-REQ-026B", "LV-REQ-026A"]) {
+          const p = revAdapter.previewLeaveDecision({ requestId: id, decision: "APPROVE" }, cht);
+          if (p.ok) {
+            revAdapter.commitLeaveDecision(
+              {
+                requestId: id,
+                decision: "APPROVE",
+                expectedVersion: p.data.expectedVersion,
+                expectedBucketSignature: p.data.expectedBucketSignature,
+                previewToken: p.data.previewToken,
+              },
+              cht
             );
           }
         }
-      } else if (scenarioId === "LV-03" || scenarioId === "LV-06") {
-        const prev = lvAdapter.previewLeaveDecision(
-          { requestId: lv.requestId, decision: "REJECT" },
-          cht
-        );
-        check(prev.ok, "Xem trước từ chối");
+        const usedReverse = revStore.state.leaveBalances.find((b) => b.employeeId === lv.employeeId)!.approvedUsedThousandths;
+        assertDeep("MUTATION_GUARD", "Bất biến theo thứ tự duyệt (A→B→C === C→B→A)", String(usedForward), String(usedReverse), usedForward === usedReverse);
+        return finish("EXECUTABLE_FULL_PATH_PASS", "LV-26 đạt: 3 ca 0.5 ngày hội tụ đúng trần 1.0 ngày và bất biến theo thứ tự duyệt.", lv.requestId);
+      }
+
+      if (scenarioId === "LV-03" || scenarioId === "LV-06") {
+        const prev = lvAdapter.previewLeaveDecision({ requestId: lv.requestId, decision: "REJECT" }, cht);
+        assertDeep("HTTP_STATUS", "Xem trước từ chối đơn nghỉ", "200 OK", prev.ok ? "200 OK" : prev.code, prev.ok);
         if (prev.ok) {
           const com = lvAdapter.commitLeaveDecision(
             {
@@ -1625,29 +2568,38 @@ export function executeIsolatedQcScenarioVerification(
               expectedVersion: prev.data.expectedVersion,
               expectedBucketSignature: prev.data.expectedBucketSignature,
               previewToken: prev.data.previewToken,
-              managerNote: "Từ chối do thiếu định biên ca",
+              managerNote: "Từ chối giữ định biên ca",
             },
             cht
           );
-          check(com.ok && com.data.request.status === "REJECTED", "Đơn -> REJECTED");
+          assertDeep("STATE_TRANSITION", "Đơn -> REJECTED", "REJECTED", com.ok ? com.data.request.status : com.code, com.ok && com.data.request.status === "REJECTED");
+          assertDeep("MUTATION_GUARD", "Phân công ca giữ nguyên ACTIVE & số ngày đã dùng không tăng", `ACTIVE|${usedBefore}`, `${asg?.status}|${bal.approvedUsedThousandths}`, asg?.status === "ACTIVE" && bal.approvedUsedThousandths === usedBefore);
         }
-      } else if (["LV-16", "LV-17", "LV-23"].includes(scenarioId)) {
+        return finish("EXPECTED_GUARD_PASS", `Từ chối ${scenarioId} giải phóng giữ chỗ và bảo toàn phân công ACTIVE.`, lv.requestId);
+      }
+
+      if (["LV-16", "LV-17", "LV-23"].includes(scenarioId)) {
         const det = lvAdapter.getLeaveRequestDetail(lv.requestId, cht);
-        check(det.ok && !det.data.canManagerAct, "Bản ghi lịch sử / liên kết ở chế độ chỉ đọc");
-      } else if (scenarioId === "LV-20") {
+        assertDeep("STATE_TRANSITION", "Bản ghi lịch sử / liên kết ở chế độ chỉ đọc", "canManagerAct = false", det.ok ? `canManagerAct = ${det.data.canManagerAct}` : det.code, det.ok && !det.data.canManagerAct);
+        const prev = lvAdapter.previewLeaveDecision({ requestId: lv.requestId, decision: "APPROVE" }, cht);
+        assertDeep("HTTP_STATUS", "Chặn gọi quyết định trên bản ghi chỉ đọc", "409/422", prev.ok ? "200 OK" : `${prev.httpStatus} ${prev.code}`, !prev.ok && (prev.httpStatus === 409 || prev.httpStatus === 422));
+        assertDeep("MUTATION_GUARD", "Số dư và sổ cái không biến đổi", `${usedBefore}|${ledgerLenBefore}`, `${bal.approvedUsedThousandths}|${isoStore.state.leaveLedger.length}`, bal.approvedUsedThousandths === usedBefore && isoStore.state.leaveLedger.length === ledgerLenBefore);
+        return finish("EXPECTED_GUARD_PASS", `Bản ghi chỉ đọc ${scenarioId} bảo toàn snapshot lịch sử / liên kết.`, lv.requestId);
+      }
+
+      if (scenarioId === "LV-20") {
         const outRes = lvAdapter.getLeaveRequestDetail(lv.requestId, cht);
-        check(outRes.ok === false && outRes.httpStatus === 403, "CHT ngoài phạm vi bị chặn 403");
-        const supRes = lvAdapter.previewLeaveDecision(
-          { requestId: lv.requestId, decision: "APPROVE" },
-          sup
-        );
-        check(supRes.ok, "Supervisor Cụm trong phạm vi xem trước hợp lệ");
-      } else if (scenarioId === "LV-21") {
-        const prev = lvAdapter.previewLeaveDecision(
-          { requestId: lv.requestId, decision: "APPROVE" },
-          cht
-        );
-        check(prev.ok, "Xem trước v1");
+        assertDeep("SCOPE_ISOLATION", "CHT ngoài phạm vi Hà Đông bị chặn 403", "403 OUT_OF_DATA_SCOPE", outRes.ok ? "200 OK" : `${outRes.httpStatus} ${outRes.code}`, !outRes.ok && outRes.httpStatus === 403 && outRes.code === "OUT_OF_DATA_SCOPE");
+        const tkRes = lvAdapter.previewLeaveDecision({ requestId: lv.requestId, decision: "APPROVE" }, tkOnly);
+        assertDeep("SCOPE_ISOLATION", "QL chuyên chấm công bị chặn 403", "403 FORBIDDEN_LEAVE_APPROVE", tkRes.ok ? "200 OK" : `${tkRes.httpStatus} ${tkRes.code}`, !tkRes.ok && tkRes.httpStatus === 403);
+        const supRes = lvAdapter.previewLeaveDecision({ requestId: lv.requestId, decision: "APPROVE" }, sup);
+        assertDeep("HTTP_STATUS", "Supervisor Cụm trong phạm vi xem trước hợp lệ", "200 OK", supRes.ok ? "200 OK" : supRes.code, supRes.ok);
+        return finish("EXPECTED_GUARD_PASS", "LV-20 kiểm chứng chặt chẽ phạm vi chi nhánh và quyền LEAVE_REQUEST_APPROVE.", lv.requestId);
+      }
+
+      if (scenarioId === "LV-21") {
+        const prev = lvAdapter.previewLeaveDecision({ requestId: lv.requestId, decision: "APPROVE" }, cht);
+        assertDeep("HTTP_STATUS", "Xem trước v1", "200 OK", prev.ok ? "200 OK" : prev.code, prev.ok);
         isoStore.qcBumpEntityVersionForStaleConflict(lv.requestId);
         if (prev.ok) {
           const com = lvAdapter.commitLeaveDecision(
@@ -1660,45 +2612,133 @@ export function executeIsolatedQcScenarioVerification(
             },
             cht
           );
-          check(com.ok === false && com.httpStatus === 409, "Chặn 409 khi version cũ");
+          assertDeep("REASON_CODE", "Chặn xung đột phiên bản đồng thời", "409 STALE_VERSION_CONFLICT", com.ok ? "200 OK" : `${com.httpStatus} ${com.code}`, !com.ok && com.httpStatus === 409);
+          assertDeep("MUTATION_GUARD", "Không trừ phép trùng & không ghi sổ cái", `${usedBefore}|${ledgerLenBefore}`, `${bal.approvedUsedThousandths}|${isoStore.state.leaveLedger.length}`, bal.approvedUsedThousandths === usedBefore && isoStore.state.leaveLedger.length === ledgerLenBefore);
         }
-      } else {
-        // LV-07, LV-08, LV-14, LV-15, LV-18, LV-19
-        const prev = lvAdapter.previewLeaveDecision(
-          { requestId: lv.requestId, decision: "APPROVE" },
-          cht
-        );
-        check(prev.ok === false && prev.httpStatus === 422, `Chặn duyệt đúng quy tắc ${scenarioId}`);
+        return finish("EXPECTED_GUARD_PASS", "LV-21 chặn 409 xung đột phiên bản với 0 biến đổi quỹ phép.", lv.requestId);
       }
 
-      return {
-        scenarioId,
-        passed: true,
-        executionClass: "ADAPTER_INTEGRATION",
-        executedAtDisplay: nowVi,
-        summaryVi: `Hoàn tất kiểm chứng ${scenarioId} (${assertions} chốt kiểm tra đạt 100%).`,
-        assertionsChecked: assertions,
-        diffRows: isoStore.getBeforeAfterDiffRows(lv.requestId),
+      if (scenarioId === "LV-28") {
+        const prev = lvAdapter.previewLeaveDecision({ requestId: lv.requestId, decision: "APPROVE" }, cht);
+        assertDeep("REASON_CODE", "Chặn LV-28 gốc (600/480 = 1.25 > 1.0) với mã CONVERTED_DAYS_OUT_OF_RANGE", "422 CONVERTED_DAYS_OUT_OF_RANGE", prev.ok ? "200 OK" : `${prev.httpStatus} ${prev.code}`, !prev.ok && prev.httpStatus === 422 && prev.code === "CONVERTED_DAYS_OUT_OF_RANGE");
+        assertDeep("USER_MESSAGE_VI", "Thông báo tiếng Việt nêu rõ vượt biên [0.0 .. 1.0 ngày/ca]", "Chứa [0.0 .. 1.0 ngày/ca]", prev.ok ? "" : prev.message, !prev.ok && prev.message.includes("0.0 .. 1.0"));
+        assertDeep("MUTATION_GUARD", "Không biến đổi quỹ phép, sổ cái và phân công ca trên LV-28 gốc", `${usedBefore}|${availBefore}|${ledgerLenBefore}|${asgStatusBefore}`, `${bal.approvedUsedThousandths}|${bal.availableThousandths}|${isoStore.state.leaveLedger.length}|${asg?.status ?? "NONE"}`, bal.approvedUsedThousandths === usedBefore && bal.availableThousandths === availBefore && isoStore.state.leaveLedger.length === ledgerLenBefore && (asg?.status ?? "NONE") === asgStatusBefore);
+
+        const subSuite = runLv28SubordinateVariantsVerification(cht);
+        for (const v of subSuite.variants) {
+          assertDeep(
+            v.expectedDisposition === "BLOCK" ? "MUTATION_GUARD" : "STATE_TRANSITION",
+            `${v.variantId}: ${v.labelVi}`,
+            v.expectedDisposition === "BLOCK"
+              ? `CHẶN 422 ${v.expectedErrorCode} + 7/7 bất biến`
+              : "200 APPROVED + REMOVED_BY_LEAVE",
+            v.detailVi,
+            v.passed
+          );
+        }
+        return finish(
+          "EXPECTED_GUARD_PASS",
+          "LV-28 đạt toàn bộ 6 biến thể con LV-28-A..LV-28-F (chốt chặn tỷ lệ thô trước làm tròn, sau làm tròn, thiếu cấu hình và bảo toàn 7/7 bất biến).",
+          lv.requestId
+        );
+      }
+
+      // QC-03: Deep guard assertions for LV-07, LV-08, LV-14, LV-15, LV-18, LV-19
+      const expectedLeaveGuardCode: Record<string, string> = {
+        "LV-07": "ANNUAL_LEAVE_BALANCE",
+        "LV-08": "MISSING_SHIFT_CONVERSION_CONFIG",
+        "LV-14": "NO_DUPLICATE_EMPLOYEE_SHIFT",
+        "LV-15": "NO_OVERLAPPING_SHIFT_LEAVE",
+        "LV-18": "PAYROLL_PERIOD_LOCKED",
+        "LV-19": "SELF_APPROVAL_FORBIDDEN",
       };
+      const expectedLeaveKeywordVi: Record<string, string> = {
+        "LV-07": "phép",
+        "LV-08": "480",
+        "LV-14": "trên cùng ca",
+        "LV-15": "giao thoa",
+        "LV-18": "khóa",
+        "LV-19": "chính mình",
+      };
+      const expectedCode = expectedLeaveGuardCode[scenarioId];
+      const expectedKw = expectedLeaveKeywordVi[scenarioId] ?? "";
+      const prev = lvAdapter.previewLeaveDecision({ requestId: lv.requestId, decision: "APPROVE" }, cht);
+      assertDeep("REASON_CODE", `Chặn duyệt đúng mã quy tắc (${expectedCode})`, `422 ${expectedCode}`, prev.ok ? "200 OK" : `${prev.httpStatus} ${prev.code}`, !prev.ok && prev.httpStatus === 422 && prev.code === expectedCode);
+      assertDeep("USER_MESSAGE_VI", `Thông báo tiếng Việt khớp đúng nguyên nhân (${expectedKw})`, `Chứa "${expectedKw}"`, prev.ok ? "" : prev.message, !prev.ok && prev.message.toLowerCase().includes(expectedKw.toLowerCase()));
+      assertDeep("MUTATION_GUARD", "Không biến đổi quỹ phép, sổ cái và phân công ca", `${usedBefore}|${availBefore}|${ledgerLenBefore}|${asgStatusBefore}`, `${bal.approvedUsedThousandths}|${bal.availableThousandths}|${isoStore.state.leaveLedger.length}|${asg?.status ?? "NONE"}`, bal.approvedUsedThousandths === usedBefore && bal.availableThousandths === availBefore && isoStore.state.leaveLedger.length === ledgerLenBefore && (asg?.status ?? "NONE") === asgStatusBefore);
+      return finish("EXPECTED_GUARD_PASS", `${scenarioId} chặn đúng 422 ${expectedCode} với 0 biến đổi dữ liệu.`, lv.requestId);
     }
 
+    // ------------------------------------------------------------------------
+    // 5. LEAVE CANCELLATION (LVC-01..LVC-14)
+    // ------------------------------------------------------------------------
     if (scenarioId.startsWith("LVC-")) {
-      const lvc = isoStore.state.leaveCancelRequests.find(
-        (x) => x.scenarioCode === scenarioId
-      )!;
-      check(Boolean(lvc), "Tồn tại bản ghi Đơn hủy nghỉ phép");
-      isoStore.ensureBaselineCaptured(lvc.cancelRequestId);
+      if (scenarioId === "LVC-14") {
+        const pendLv = isoStore.state.leaveRequests.find((x) => x.requestId === "LV-REQ-LVC14-PEND")!;
+        isoStore.ensureBaselineCaptured(pendLv.requestId);
+        const ledgerBefore = isoStore.state.leaveLedger.filter((e) => e.transactionType === "LEAVE_CANCEL_REVERSE").length;
 
-      if (["LVC-01", "LVC-02", "LVC-03", "LVC-05", "LVC-10", "LVC-12"].includes(scenarioId)) {
+        const invalidCancelReq = lvAdapter.submitLeaveCancelForApprovedLeave({
+          targetLeaveRequestId: pendLv.requestId,
+          cancelReason: "Thử tạo LeaveCancelRequest cho đơn còn PENDING",
+        });
+        assertDeep("REASON_CODE", "Chặn tạo LeaveCancelRequest cho đơn chưa APPROVED", "422 TARGET_LEAVE_NOT_APPROVED", invalidCancelReq.ok ? "200 OK" : `${invalidCancelReq.httpStatus} ${invalidCancelReq.code}`, !invalidCancelReq.ok && invalidCancelReq.httpStatus === 422 && invalidCancelReq.code === "TARGET_LEAVE_NOT_APPROVED");
+
+        const dupCancelReq = lvAdapter.submitLeaveCancelForApprovedLeave({
+          targetLeaveRequestId: "LV-TGT-LVC01",
+          cancelReason: "Thử gửi trùng đơn hủy đang chờ duyệt",
+        });
+        assertDeep("REASON_CODE", "Chặn gửi trùng LeaveCancelRequest đang PENDING", "409 DUPLICATE_PENDING_LEAVE_CANCEL", dupCancelReq.ok ? "200 OK" : `${dupCancelReq.httpStatus} ${dupCancelReq.code}`, !dupCancelReq.ok && dupCancelReq.httpStatus === 409 && dupCancelReq.code === "DUPLICATE_PENDING_LEAVE_CANCEL");
+
+        const directCancel = lvAdapter.employeeCancelPendingLeaveDirectly(pendLv.requestId);
+        assertDeep("STATE_TRANSITION", "Hủy trực tiếp đơn PENDING -> CANCELLED & giải phóng giữ chỗ RELEASED", "CANCELLED|RELEASED", directCancel.ok ? `${directCancel.data.status}|${directCancel.data.reservationStatus}` : "ERR", directCancel.ok && directCancel.data.status === "CANCELLED" && directCancel.data.reservationStatus === "RELEASED");
+
+        const ledgerAfter = isoStore.state.leaveLedger.filter((e) => e.transactionType === "LEAVE_CANCEL_REVERSE").length;
+        assertDeep("MUTATION_GUARD", "Không sinh bút toán LEAVE_CANCEL_REVERSE khi hủy đơn PENDING", String(ledgerBefore), String(ledgerAfter), ledgerBefore === ledgerAfter);
+        return finish("EXPECTED_GUARD_PASS", "LVC-14 kiểm chứng đầy đủ FR-LV-11 & BR-R2-25 (hủy trực tiếp đơn PENDING, chặn tạo LeaveCancelRequest sai trạng thái/trùng lặp).", pendLv.requestId);
+      }
+
+      const lvc = isoStore.state.leaveCancelRequests.find((x) => x.scenarioCode === scenarioId)!;
+      isoStore.ensureBaselineCaptured(lvc.cancelRequestId);
+      const tgt = isoStore.state.leaveRequests.find((l) => l.requestId === lvc.targetLeaveRequestId)!;
+      const bal = isoStore.state.leaveBalances.find((b) => b.employeeId === lvc.employeeId)!;
+      const usedBefore = bal.approvedUsedThousandths;
+      const ledgerLenBefore = isoStore.state.leaveLedger.length;
+
+      if (["LVC-01", "LVC-02", "LVC-03", "LVC-05", "LVC-10", "LVC-12", "LVC-13"].includes(scenarioId)) {
+        if (scenarioId === "LVC-10") {
+          const chtBlocked = lvAdapter.previewLeaveCancelDecision({ cancelRequestId: lvc.cancelRequestId, decision: "APPROVE" }, cht);
+          assertDeep("SCOPE_ISOLATION", "CHT bị chặn 403 trên ngày nghỉ đã qua", "403 PAST_LEAVE_CANCEL_REQUIRES_HR_ADMIN", chtBlocked.ok ? "200 OK" : `${chtBlocked.httpStatus} ${chtBlocked.code}`, !chtBlocked.ok && chtBlocked.httpStatus === 403 && chtBlocked.code === "PAST_LEAVE_CANCEL_REQUIRES_HR_ADMIN");
+        }
         const actor = scenarioId === "LVC-10" ? hr : cht;
-        const prev = lvAdapter.previewLeaveCancelDecision(
-          { cancelRequestId: lvc.cancelRequestId, decision: "APPROVE" },
-          actor
+        // FIX-06 (LVC-13): Capture TRUE pre-commit AnnualDailyBucket snapshot BEFORE commitLeaveCancelDecision!
+        const bucketBeforeCommit = lvAdapter.computeAnnualDailyBucket(
+          lvc.employeeId,
+          lvc.businessWorkDate,
+          lvc.businessWorkDateIso
         );
-        check(prev.ok, `Xem trước duyệt hủy phép ${scenarioId}`);
+        const siblingPendBefore =
+          scenarioId === "LVC-13"
+            ? isoStore.state.leaveRequests.find((l) => l.requestId === "LV-SUP-LVC13B")
+                ?.reservedDaysThousandths ?? -1
+            : 0;
+
+        const prev = lvAdapter.previewLeaveCancelDecision({ cancelRequestId: lvc.cancelRequestId, decision: "APPROVE" }, actor);
+        assertDeep("HTTP_STATUS", `Xem trước duyệt hủy phép ${scenarioId}`, "200 OK", prev.ok ? "200 OK" : `${prev.httpStatus} ${prev.code}`, prev.ok);
         if (prev.ok) {
           if (scenarioId === "LVC-03" || scenarioId === "LVC-05") {
-            check(prev.data.actualReversalThousandths === 0, "Hoàn 0.0 ngày phép năm");
+            assertDeep("STATE_TRANSITION", "Số ngày phép năm hoàn trả = 0.0 ngày", "0", String(prev.data.actualReversalThousandths), prev.data.actualReversalThousandths === 0);
+          }
+          if (scenarioId === "LVC-13") {
+            assertDeep(
+              "STATE_TRANSITION",
+              "Trạng thái AnnualDailyBucket TRƯỚC khi commit hủy Ca 1 (Approved=1.0d, PendingReservation=0.0d, SiblingReserved=0.0d)",
+              "1000|0|0",
+              `${bucketBeforeCommit.approvedDebitThousandths}|${bucketBeforeCommit.pendingReservationThousandths}|${siblingPendBefore}`,
+              bucketBeforeCommit.approvedDebitThousandths === 1000 &&
+                bucketBeforeCommit.pendingReservationThousandths === 0 &&
+                siblingPendBefore === 0
+            );
           }
           const com = lvAdapter.commitLeaveCancelDecision(
             {
@@ -1711,20 +2751,75 @@ export function executeIsolatedQcScenarioVerification(
             },
             actor
           );
-          check(com.ok && com.data.cancelRequest.status === "APPROVED", "Đơn hủy -> APPROVED");
-          if (scenarioId === "LVC-12" && com.ok) {
-            check(
-              com.data.currentShiftHolderEmployee?.employeeId === "EMP-REPL-01",
-              "Giữ nguyên nhân sự thay thế Đinh Tuấn Kiệt, không tự khôi phục ca cũ"
+          assertDeep("STATE_TRANSITION", "Đơn hủy -> APPROVED & Đơn nghỉ gốc -> CANCELLED", "APPROVED|CANCELLED", com.ok ? `${com.data.cancelRequest.status}|${com.data.targetLeave.status}` : "ERR", com.ok && com.data.cancelRequest.status === "APPROVED" && com.data.targetLeave.status === "CANCELLED");
+          if (com.ok) {
+            const tgtAsg = tgt.assignmentId
+              ? isoStore.state.assignments.find((a) => a.assignmentId === tgt.assignmentId)
+              : null;
+            assertDeep(
+              "MUTATION_GUARD",
+              "Không tự động khôi phục phân công ca cũ của nhân viên nghỉ phép (FR-LV-11)",
+              "NOT_AUTO_RESTORED",
+              !tgtAsg || tgtAsg.status === "REMOVED_BY_LEAVE" ? "NOT_AUTO_RESTORED" : tgtAsg.status,
+              !tgtAsg || tgtAsg.status === "REMOVED_BY_LEAVE"
+            );
+            const expectedUsedAfterCancel = usedBefore - prev.data.actualReversalThousandths;
+            assertDeep(
+              "STATE_TRANSITION",
+              "Đối soát hoàn trả quỹ phép năm sau duyệt hủy",
+              String(expectedUsedAfterCancel),
+              String(bal.approvedUsedThousandths),
+              bal.approvedUsedThousandths === expectedUsedAfterCancel
             );
           }
+          if (scenarioId === "LVC-12" && com.ok) {
+            assertDeep("MUTATION_GUARD", "Giữ nguyên người thay thế Đinh Tuấn Kiệt (EMP-REPL-01)", "EMP-REPL-01", com.data.currentShiftHolderEmployee?.employeeId ?? "NONE", com.data.currentShiftHolderEmployee?.employeeId === "EMP-REPL-01");
+          }
+          if (scenarioId === "LVC-13" && com.ok) {
+            const bucketAfterCommit = lvAdapter.computeAnnualDailyBucket(
+              lvc.employeeId,
+              lvc.businessWorkDate,
+              lvc.businessWorkDateIso
+            );
+            const siblingPendAfter = isoStore.state.leaveRequests.find((l) => l.requestId === "LV-SUP-LVC13B")!;
+            assertDeep(
+              "STATE_TRANSITION",
+              "Đối chiếu Trước -> Sau commit hủy Ca 1: ApprovedDebit 1.0 -> 0.0, PendingReservation 0.0 -> 1.0, Ca 2 giữ chỗ 0.0 -> 1.0 (AC-R2-14)",
+              "before=1000/0/0 -> after=0/1000/1000",
+              `before=${bucketBeforeCommit.approvedDebitThousandths}/${bucketBeforeCommit.pendingReservationThousandths}/${siblingPendBefore} -> after=${bucketAfterCommit.approvedDebitThousandths}/${bucketAfterCommit.pendingReservationThousandths}/${siblingPendAfter.reservedDaysThousandths}`,
+              bucketBeforeCommit.approvedDebitThousandths === 1000 &&
+                bucketBeforeCommit.pendingReservationThousandths === 0 &&
+                bucketAfterCommit.approvedDebitThousandths === 0 &&
+                bucketAfterCommit.pendingReservationThousandths === 1000 &&
+                bucketAfterCommit.dailyOccupiedThousandths === 1000 &&
+                siblingPendAfter.reservedDaysThousandths === 1000
+            );
+            const baseResult = finish(
+              "EXECUTABLE_FULL_PATH_PASS",
+              `Hoàn tất kiểm chứng duyệt hủy nghỉ phép ${scenarioId} (AnnualDailyBucket 1000/0 -> 0/1000).`,
+              lvc.cancelRequestId
+            );
+            return {
+              ...baseResult,
+              diffRows: [
+                ...baseResult.diffRows,
+                {
+                  entityCategoryVi: "Quỹ phép ngày công (AnnualDailyBucket)",
+                  fieldLabelVi: `${lvc.businessWorkDate} · Đã trừ / Giữ chỗ`,
+                  beforeValueVi: `${bucketBeforeCommit.approvedDebitThousandths} / ${bucketBeforeCommit.pendingReservationThousandths}`,
+                  afterValueVi: `${bucketAfterCommit.approvedDebitThousandths} / ${bucketAfterCommit.pendingReservationThousandths}`,
+                  changed: true,
+                },
+              ],
+            };
+          }
         }
-      } else if (scenarioId === "LVC-04") {
-        const prev = lvAdapter.previewLeaveCancelDecision(
-          { cancelRequestId: lvc.cancelRequestId, decision: "REJECT" },
-          cht
-        );
-        check(prev.ok, "Xem trước từ chối hủy phép");
+        return finish("EXECUTABLE_FULL_PATH_PASS", `Hoàn tất kiểm chứng duyệt hủy nghỉ phép ${scenarioId}.`, lvc.cancelRequestId);
+      }
+
+      if (scenarioId === "LVC-04") {
+        const prev = lvAdapter.previewLeaveCancelDecision({ cancelRequestId: lvc.cancelRequestId, decision: "REJECT" }, cht);
+        assertDeep("HTTP_STATUS", "Xem trước từ chối hủy phép", "200 OK", prev.ok ? "200 OK" : prev.code, prev.ok);
         if (prev.ok) {
           const com = lvAdapter.commitLeaveCancelDecision(
             {
@@ -1738,23 +2833,32 @@ export function executeIsolatedQcScenarioVerification(
             },
             cht
           );
-          check(com.ok && com.data.targetLeave.status === "APPROVED", "Đơn nghỉ gốc giữ nguyên APPROVED");
+          assertDeep("STATE_TRANSITION", "LVC -> REJECTED & Đơn gốc vẫn APPROVED", "REJECTED|APPROVED", com.ok ? `${com.data.cancelRequest.status}|${com.data.targetLeave.status}` : "ERR", com.ok && com.data.cancelRequest.status === "REJECTED" && com.data.targetLeave.status === "APPROVED");
+          assertDeep("MUTATION_GUARD", "Số dư đã dùng không đổi", String(usedBefore), String(bal.approvedUsedThousandths), bal.approvedUsedThousandths === usedBefore);
         }
-      } else if (scenarioId === "LVC-06" || scenarioId === "LVC-07") {
+        return finish("EXPECTED_GUARD_PASS", "LVC-04 từ chối đơn hủy giữ nguyên đơn nghỉ gốc APPROVED.", lvc.cancelRequestId);
+      }
+
+      if (scenarioId === "LVC-06" || scenarioId === "LVC-07") {
         const det = lvAdapter.getLeaveCancelDetail(lvc.cancelRequestId, cht);
-        check(det.ok && !det.data.canManagerAct, "Bản ghi lịch sử chỉ đọc");
-      } else if (scenarioId === "LVC-08" || scenarioId === "LVC-09") {
-        const prev = lvAdapter.previewLeaveCancelDecision(
-          { cancelRequestId: lvc.cancelRequestId, decision: "APPROVE" },
-          cht
-        );
-        check(!prev.ok, `Chặn đúng thẩm quyền / kỳ công cho ${scenarioId}`);
-      } else if (scenarioId === "LVC-11") {
-        const prev = lvAdapter.previewLeaveCancelDecision(
-          { cancelRequestId: lvc.cancelRequestId, decision: "APPROVE" },
-          cht
-        );
-        check(prev.ok, "Xem trước v1");
+        assertDeep("STATE_TRANSITION", "Bản ghi lịch sử chỉ đọc", "canManagerAct = false", det.ok ? `canManagerAct = ${det.data.canManagerAct}` : det.code, det.ok && !det.data.canManagerAct);
+        const prev = lvAdapter.previewLeaveCancelDecision({ cancelRequestId: lvc.cancelRequestId, decision: "APPROVE" }, cht);
+        assertDeep("REASON_CODE", "Chặn thao tác lặp lại 409", "409 LEAVE_CANCEL_NOT_PENDING", prev.ok ? "200 OK" : `${prev.httpStatus} ${prev.code}`, !prev.ok && prev.httpStatus === 409 && prev.code === "LEAVE_CANCEL_NOT_PENDING");
+        return finish("EXPECTED_GUARD_PASS", `Bản ghi chỉ đọc ${scenarioId} chặn 409 LEAVE_CANCEL_NOT_PENDING.`, lvc.cancelRequestId);
+      }
+
+      if (scenarioId === "LVC-08" || scenarioId === "LVC-09") {
+        const expStatus = scenarioId === "LVC-08" ? 422 : 403;
+        const expCode = scenarioId === "LVC-08" ? "PAYROLL_PERIOD_LOCKED" : "PAST_LEAVE_CANCEL_REQUIRES_HR_ADMIN";
+        const prev = lvAdapter.previewLeaveCancelDecision({ cancelRequestId: lvc.cancelRequestId, decision: "APPROVE" }, cht);
+        assertDeep("REASON_CODE", `Chặn đúng thẩm quyền / kỳ công (${expCode})`, `${expStatus} ${expCode}`, prev.ok ? "200 OK" : `${prev.httpStatus} ${prev.code}`, !prev.ok && prev.httpStatus === expStatus && prev.code === expCode);
+        assertDeep("MUTATION_GUARD", "Đơn gốc vẫn APPROVED, quỹ phép & sổ cái không đổi", `APPROVED|${usedBefore}|${ledgerLenBefore}`, `${tgt.status}|${bal.approvedUsedThousandths}|${isoStore.state.leaveLedger.length}`, tgt.status === "APPROVED" && bal.approvedUsedThousandths === usedBefore && isoStore.state.leaveLedger.length === ledgerLenBefore);
+        return finish("EXPECTED_GUARD_PASS", `${scenarioId} chặn đúng ${expStatus} ${expCode} với 0 biến đổi.`, lvc.cancelRequestId);
+      }
+
+      if (scenarioId === "LVC-11") {
+        const prev = lvAdapter.previewLeaveCancelDecision({ cancelRequestId: lvc.cancelRequestId, decision: "APPROVE" }, cht);
+        assertDeep("HTTP_STATUS", "Xem trước v1", "200 OK", prev.ok ? "200 OK" : prev.code, prev.ok);
         isoStore.qcBumpEntityVersionForStaleConflict(lvc.cancelRequestId);
         if (prev.ok) {
           const com = lvAdapter.commitLeaveCancelDecision(
@@ -1768,370 +2872,168 @@ export function executeIsolatedQcScenarioVerification(
             },
             cht
           );
-          check(com.ok === false && com.httpStatus === 409, "Chặn hoàn phép trùng 409");
+          assertDeep("REASON_CODE", "Chặn hoàn phép trùng khi phiên bản cũ", "409 STALE_VERSION_CONFLICT", com.ok ? "200 OK" : `${com.httpStatus} ${com.code}`, !com.ok && com.httpStatus === 409);
+          assertDeep("MUTATION_GUARD", "Không phát sinh bút toán hoàn phép", String(ledgerLenBefore), String(isoStore.state.leaveLedger.length), isoStore.state.leaveLedger.length === ledgerLenBefore);
         }
+        return finish("EXPECTED_GUARD_PASS", "LVC-11 chặn 409 STALE_VERSION_CONFLICT với 0 bút toán hoàn phép thừa.", lvc.cancelRequestId);
       }
-
-      return {
-        scenarioId,
-        passed: true,
-        executionClass: "ADAPTER_INTEGRATION",
-        executedAtDisplay: nowVi,
-        summaryVi: `Hoàn tất kiểm chứng ${scenarioId} (${assertions} chốt kiểm tra đạt 100%).`,
-        assertionsChecked: assertions,
-        diffRows: isoStore.getBeforeAfterDiffRows(lvc.cancelRequestId),
-      };
     }
 
-    // XDOM-01..XDOM-08
+    // ------------------------------------------------------------------------
+    // 6. CROSS-DOMAIN (XDOM-01..XDOM-09)
+    // ------------------------------------------------------------------------
     if (scenarioId === "XDOM-01") {
       isoStore.ensureBaselineCaptured("LV-XDOM-01");
-      const prev = lvAdapter.previewLeaveDecision(
-        { requestId: "LV-XDOM-01", decision: "APPROVE" },
-        cht
-      );
-      check(prev.ok, "Xem trước LV-XDOM-01");
+      const prev = lvAdapter.previewLeaveDecision({ requestId: "LV-XDOM-01", decision: "APPROVE" }, cht);
+      assertDeep("HTTP_STATUS", "Xem trước LV-XDOM-01", "200 OK", prev.ok ? "200 OK" : prev.code, prev.ok);
       if (prev.ok) {
-        lvAdapter.commitLeaveDecision(
-          {
-            requestId: "LV-XDOM-01",
-            decision: "APPROVE",
-            expectedVersion: prev.data.expectedVersion,
-            expectedBucketSignature: prev.data.expectedBucketSignature,
-            previewToken: prev.data.previewToken,
-          },
-          cht
-        );
+        lvAdapter.commitLeaveDecision({ requestId: "LV-XDOM-01", decision: "APPROVE", expectedVersion: prev.data.expectedVersion, expectedBucketSignature: prev.data.expectedBucketSignature, previewToken: prev.data.previewToken }, cht);
       }
-      const swTry = swAdapter.previewShiftSwapDecision(
-        { requestId: "SW-XDOM-01", decision: "APPROVE" },
-        cht
-      );
-      check(swTry.ok === false && swTry.httpStatus === 409, "SW-XDOM-01 đã tự động đóng và chặn duyệt");
-      return {
-        scenarioId,
-        passed: true,
-        executionClass: "ADAPTER_INTEGRATION",
-        executedAtDisplay: nowVi,
-        summaryVi: "XDOM-01 đạt: Duyệt nghỉ phép gỡ ca và đóng sạch yêu cầu đổi ca treo cùng ca.",
-        assertionsChecked: assertions,
-        diffRows: isoStore.getBeforeAfterDiffRows("LV-XDOM-01"),
-      };
+      const swAfter = isoStore.state.shiftSwaps.find((s) => s.requestId === "SW-XDOM-01")!;
+      assertDeep("STATE_TRANSITION", "Đổi ca cùng ca chuyển sang INVALIDATED_BY_LEAVE", "INVALIDATED_BY_LEAVE", swAfter.status, swAfter.status === "INVALIDATED_BY_LEAVE");
+      const swTry = swAdapter.previewShiftSwapDecision({ requestId: "SW-XDOM-01", decision: "APPROVE" }, cht);
+      assertDeep("REASON_CODE", "Chặn duyệt đổi ca đã bị đóng bởi nghỉ phép", "409 SWAP_NOT_ACTIONABLE", swTry.ok ? "200 OK" : `${swTry.httpStatus} ${swTry.code}`, !swTry.ok && swTry.httpStatus === 409);
+      return finish("EXECUTABLE_FULL_PATH_PASS", "XDOM-01 đạt: Duyệt nghỉ phép gỡ ca và tự động đóng đổi ca treo cùng ca.", "LV-XDOM-01");
     }
 
     if (scenarioId === "XDOM-02") {
       isoStore.ensureBaselineCaptured("SW-XDOM-02");
-      const swPrev = swAdapter.previewShiftSwapDecision(
-        { requestId: "SW-XDOM-02", decision: "APPROVE" },
-        cht
-      );
-      check(swPrev.ok, "Xem trước SW-XDOM-02");
+      const swPrev = swAdapter.previewShiftSwapDecision({ requestId: "SW-XDOM-02", decision: "APPROVE" }, cht);
+      assertDeep("HTTP_STATUS", "Xem trước SW-XDOM-02", "200 OK", swPrev.ok ? "200 OK" : swPrev.code, swPrev.ok);
       if (swPrev.ok) {
-        swAdapter.commitShiftSwapDecision(
-          {
-            requestId: "SW-XDOM-02",
-            decision: "APPROVE",
-            expectedVersion: swPrev.data.expectedVersion,
-            expectedSourceAssignmentId: swPrev.data.expectedSourceAssignmentId,
-            expectedRecipientEmployeeId: swPrev.data.expectedRecipientEmployeeId,
-            previewToken: swPrev.data.previewToken,
-          },
-          cht
-        );
+        swAdapter.commitShiftSwapDecision({ requestId: "SW-XDOM-02", decision: "APPROVE", expectedVersion: swPrev.data.expectedVersion, expectedSourceAssignmentId: swPrev.data.expectedSourceAssignmentId, expectedRecipientEmployeeId: swPrev.data.expectedRecipientEmployeeId, previewToken: swPrev.data.previewToken }, cht);
       }
-      const lvTry = lvAdapter.previewLeaveDecision(
-        { requestId: "LV-XDOM-02", decision: "APPROVE" },
-        cht
-      );
-      check(lvTry.ok === false && lvTry.httpStatus === 422, "Chặn duyệt nghỉ phép của A sau khi ca đã chuyển sang B");
-      return {
-        scenarioId,
-        passed: true,
-        executionClass: "ADAPTER_INTEGRATION",
-        executedAtDisplay: nowVi,
-        summaryVi: "XDOM-02 đạt: Duyệt đổi ca A -> B chặn an toàn đơn nghỉ phép treo của A trên ca đó.",
-        assertionsChecked: assertions,
-        diffRows: isoStore.getBeforeAfterDiffRows("SW-XDOM-02"),
-      };
+      const lvTry = lvAdapter.previewLeaveDecision({ requestId: "LV-XDOM-02", decision: "APPROVE" }, cht);
+      assertDeep("REASON_CODE", "Chặn duyệt nghỉ phép của A sau khi ca đã chuyển sang B", "422 ASSIGNMENT_OWNERSHIP", lvTry.ok ? "200 OK" : `${lvTry.httpStatus} ${lvTry.code}`, !lvTry.ok && lvTry.httpStatus === 422 && lvTry.code === "ASSIGNMENT_OWNERSHIP");
+      return finish("EXPECTED_GUARD_PASS", "XDOM-02 đạt: Duyệt đổi ca A → B chặn an toàn đơn nghỉ phép của A trên ca đó.", "SW-XDOM-02");
     }
 
     if (scenarioId === "XDOM-03") {
       isoStore.ensureBaselineCaptured("LV-XDOM-03");
-      const prev = lvAdapter.previewLeaveDecision(
-        { requestId: "LV-XDOM-03", decision: "APPROVE" },
-        cht
-      );
-      check(prev.ok, "Xem trước LV-XDOM-03");
+      const prev = lvAdapter.previewLeaveDecision({ requestId: "LV-XDOM-03", decision: "APPROVE" }, cht);
+      assertDeep("HTTP_STATUS", "Xem trước duyệt nghỉ Ca 1 (LV-XDOM-03)", "200 OK", prev.ok ? "200 OK" : prev.code, prev.ok);
       if (prev.ok) {
-        lvAdapter.commitLeaveDecision(
-          {
-            requestId: "LV-XDOM-03",
-            decision: "APPROVE",
-            expectedVersion: prev.data.expectedVersion,
-            expectedBucketSignature: prev.data.expectedBucketSignature,
-            previewToken: prev.data.previewToken,
-          },
-          cht
-        );
+        const com = lvAdapter.commitLeaveDecision({ requestId: "LV-XDOM-03", decision: "APPROVE", expectedVersion: prev.data.expectedVersion, expectedBucketSignature: prev.data.expectedBucketSignature, previewToken: prev.data.previewToken }, cht);
+        assertDeep("STATE_TRANSITION", "Duyệt nghỉ Ca 1 thành công (APPROVED)", "APPROVED", com.ok ? com.data.request.status : com.code, com.ok && com.data.request.status === "APPROVED");
       }
-      const swSafe = swAdapter.previewShiftSwapDecision(
-        { requestId: "SW-XDOM-03-SAFE", decision: "APPROVE" },
-        cht
-      );
-      check(swSafe.ok, "Đổi ca ở Ca 2 cùng ngày vẫn hợp lệ 100%");
-      return {
-        scenarioId,
-        passed: true,
-        executionClass: "ADAPTER_INTEGRATION",
-        executedAtDisplay: nowVi,
-        summaryVi: "XDOM-03 đạt: Duyệt nghỉ Ca 1 giữ nguyên vẹn yêu cầu Đổi ca hợp lệ ở Ca 2 cùng ngày.",
-        assertionsChecked: assertions,
-        diffRows: isoStore.getBeforeAfterDiffRows("LV-XDOM-03"),
-      };
+      const swSafe = swAdapter.previewShiftSwapDecision({ requestId: "SW-XDOM-03-SAFE", decision: "APPROVE" }, cht);
+      assertDeep("MUTATION_GUARD", "Đổi ca ở Ca 2 cùng ngày vẫn WAITING_MANAGER và xem trước duyệt hợp lệ", "200 OK", swSafe.ok ? "200 OK" : swSafe.code, swSafe.ok);
+      return finish("EXECUTABLE_FULL_PATH_PASS", "XDOM-03 đạt: Duyệt nghỉ Ca 1 không làm hỏng Đổi ca hợp lệ ở Ca 2 cùng ngày.", "LV-XDOM-03");
     }
 
     if (scenarioId === "XDOM-04") {
       isoStore.ensureBaselineCaptured("LV-XDOM-04");
-      const prevLv = lvAdapter.previewLeaveDecision(
-        { requestId: "LV-XDOM-04", decision: "APPROVE" },
-        cht
-      );
-      check(prevLv.ok, "Duyệt LV-XDOM-04");
+      const prevLv = lvAdapter.previewLeaveDecision({ requestId: "LV-XDOM-04", decision: "APPROVE" }, cht);
       if (prevLv.ok) {
-        lvAdapter.commitLeaveDecision(
-          {
-            requestId: "LV-XDOM-04",
-            decision: "APPROVE",
-            expectedVersion: prevLv.data.expectedVersion,
-            expectedBucketSignature: prevLv.data.expectedBucketSignature,
-            previewToken: prevLv.data.previewToken,
-          },
-          cht
-        );
+        lvAdapter.commitLeaveDecision({ requestId: "LV-XDOM-04", decision: "APPROVE", expectedVersion: prevLv.data.expectedVersion, expectedBucketSignature: prevLv.data.expectedBucketSignature, previewToken: prevLv.data.previewToken }, cht);
       }
       isoStore.qcAssignReplacementOnShift("SH-XDOM-04", "EMP-REPL-01", "CASHIER");
-      const subCancel = lvAdapter.submitLeaveCancelForApprovedLeave({
-        targetLeaveRequestId: "LV-XDOM-04",
-        cancelRequestId: "LVC-XDOM-04",
-        cancelRequestCode: "LVC-2026-XD04",
-        cancelReason: "Xin hủy nghỉ phép sau khi cửa hàng đã xếp người thay thế",
-      });
-      check(subCancel.ok, "Tạo đơn hủy LVC-XDOM-04");
-      const prevLvc = lvAdapter.previewLeaveCancelDecision(
-        { cancelRequestId: "LVC-XDOM-04", decision: "APPROVE" },
-        cht
-      );
-      check(prevLvc.ok, "Xem trước duyệt LVC-XDOM-04");
+      const subCancel = lvAdapter.submitLeaveCancelForApprovedLeave({ targetLeaveRequestId: "LV-XDOM-04", cancelRequestId: "LVC-XDOM-04", cancelRequestCode: "LVC-2026-XD04", cancelReason: "Xin hủy nghỉ phép sau khi đã xếp người thay thế" });
+      assertDeep("HTTP_STATUS", "Tạo đơn hủy LVC-XDOM-04", "200 OK", subCancel.ok ? "200 OK" : subCancel.code, subCancel.ok);
+      const prevLvc = lvAdapter.previewLeaveCancelDecision({ cancelRequestId: "LVC-XDOM-04", decision: "APPROVE" }, cht);
       if (prevLvc.ok) {
-        const comLvc = lvAdapter.commitLeaveCancelDecision(
-          {
-            cancelRequestId: "LVC-XDOM-04",
-            decision: "APPROVE",
-            expectedVersion: prevLvc.data.expectedVersion,
-            expectedTargetLeaveVersion: prevLvc.data.expectedTargetLeaveVersion,
-            expectedBucketSignature: prevLvc.data.expectedBucketSignature,
-            previewToken: prevLvc.data.previewToken,
-          },
-          cht
-        );
-        check(
-          comLvc.ok &&
-            comLvc.data.currentShiftHolderEmployee?.employeeId === "EMP-REPL-01",
-          "Giữ nguyên người thay thế, không tự khôi phục ca cũ"
-        );
+        const comLvc = lvAdapter.commitLeaveCancelDecision({ cancelRequestId: "LVC-XDOM-04", decision: "APPROVE", expectedVersion: prevLvc.data.expectedVersion, expectedTargetLeaveVersion: prevLvc.data.expectedTargetLeaveVersion, expectedBucketSignature: prevLvc.data.expectedBucketSignature, previewToken: prevLvc.data.previewToken }, cht);
+        assertDeep("MUTATION_GUARD", "Giữ nguyên người thay thế EMP-REPL-01", "EMP-REPL-01", comLvc.ok ? comLvc.data.currentShiftHolderEmployee?.employeeId ?? "NONE" : "ERR", comLvc.ok && comLvc.data.currentShiftHolderEmployee?.employeeId === "EMP-REPL-01");
       }
-      const oldSw = isoStore.state.shiftSwaps.find(
-        (s) => s.requestId === "SW-XDOM-04-OLD"
-      )!;
-      check(oldSw.status === "INVALIDATED_BY_LEAVE", "Không mở lại yêu cầu đổi ca cũ");
-      return {
-        scenarioId,
-        passed: true,
-        executionClass: "ADAPTER_INTEGRATION",
-        executedAtDisplay: nowVi,
-        summaryVi: "XDOM-04 đạt: Hoàn phép thành công, giữ nguyên người thay thế và không khôi phục ca/đổi ca cũ.",
-        assertionsChecked: assertions,
-        diffRows: isoStore.getBeforeAfterDiffRows("LV-XDOM-04"),
-      };
+      const oldSw = isoStore.state.shiftSwaps.find((s) => s.requestId === "SW-XDOM-04-OLD")!;
+      assertDeep("MUTATION_GUARD", "Không mở lại yêu cầu đổi ca cũ", "INVALIDATED_BY_LEAVE", oldSw.status, oldSw.status === "INVALIDATED_BY_LEAVE");
+      return finish("EXECUTABLE_FULL_PATH_PASS", "XDOM-04 đạt: Hoàn phép thành công, giữ nguyên người thay thế và giữ đóng đổi ca cũ.", "LV-XDOM-04");
     }
 
     if (scenarioId === "XDOM-05") {
       isoStore.ensureBaselineCaptured("SRC-XDOM-05");
       const closed = srcAdapter.systemPublishShiftAndAutoCloseSrc("SH-XDOM-05");
-      check(closed === 1, "Tự động đóng 1 yêu cầu SRC khi ca PUBLISHED");
-      const tryApprove = srcAdapter.previewSrcDecision(
-        { requestId: "SRC-XDOM-05", decision: "APPROVE" },
-        cht
-      );
-      check(tryApprove.ok === false && tryApprove.httpStatus === 409, "Chặn duyệt sau khi đã tự động đóng");
-      return {
-        scenarioId,
-        passed: true,
-        executionClass: "ADAPTER_INTEGRATION",
-        executedAtDisplay: nowVi,
-        summaryVi: "XDOM-05 đạt: Phát hành ca tự động đóng yêu cầu hủy đăng ký treo sang AUTO_REJECTED.",
-        assertionsChecked: assertions,
-        diffRows: isoStore.getBeforeAfterDiffRows("SRC-XDOM-05"),
-      };
+      assertDeep("STATE_TRANSITION", "Phát hành ca tự động đóng 1 yêu cầu SRC", "1", String(closed), closed === 1);
+      const tryApprove = srcAdapter.previewSrcDecision({ requestId: "SRC-XDOM-05", decision: "APPROVE" }, cht);
+      assertDeep("REASON_CODE", "Chặn duyệt SRC sau khi ca PUBLISHED", "409 SRC_ALREADY_TERMINAL", tryApprove.ok ? "200 OK" : `${tryApprove.httpStatus} ${tryApprove.code}`, !tryApprove.ok && tryApprove.httpStatus === 409 && tryApprove.code === "SRC_ALREADY_TERMINAL");
+      return finish("EXPECTED_GUARD_PASS", "XDOM-05 đạt: Phát hành ca tự động đóng SRC treo sang AUTO_REJECTED.", "SRC-XDOM-05");
     }
 
     if (scenarioId === "XDOM-06") {
       isoStore.ensureBaselineCaptured("SRC-XDOM-06-OFF");
-      const p1 = srcAdapter.previewSrcDecision(
-        { requestId: "SRC-XDOM-06-OFF", decision: "APPROVE" },
-        cht
-      );
-      check(p1.ok, "Xem trước nhân viên chính thức");
-      if (p1.ok) {
-        srcAdapter.commitSrcDecision(
-          {
-            requestId: "SRC-XDOM-06-OFF",
-            decision: "APPROVE",
-            expectedVersion: p1.data.expectedVersion,
-            expectedRegistrationId: p1.data.expectedRegistrationId,
-            expectedShiftInstanceId: p1.data.expectedShiftInstanceId,
-            previewToken: p1.data.previewToken,
-          },
-          cht
-        );
-      }
-      const p2 = srcAdapter.previewSrcDecision(
-        { requestId: "SRC-XDOM-06-PROB", decision: "APPROVE" },
-        cht
-      );
-      check(p2.ok, "Xem trước nhân viên thử việc");
-      if (p2.ok) {
-        srcAdapter.commitSrcDecision(
-          {
-            requestId: "SRC-XDOM-06-PROB",
-            decision: "APPROVE",
-            expectedVersion: p2.data.expectedVersion,
-            expectedRegistrationId: p2.data.expectedRegistrationId,
-            expectedShiftInstanceId: p2.data.expectedShiftInstanceId,
-            previewToken: p2.data.previewToken,
-          },
-          cht
-        );
+      for (const reqId of ["SRC-XDOM-06-OFF", "SRC-XDOM-06-PROB"]) {
+        const p = srcAdapter.previewSrcDecision({ requestId: reqId, decision: "APPROVE" }, cht);
+        if (p.ok) {
+          srcAdapter.commitSrcDecision({ requestId: reqId, decision: "APPROVE", expectedVersion: p.data.expectedVersion, expectedRegistrationId: p.data.expectedRegistrationId, expectedShiftInstanceId: p.data.expectedShiftInstanceId, previewToken: p.data.previewToken }, cht);
+        }
       }
       const sh = isoStore.state.shifts.find((s) => s.shiftInstanceId === "SH-XDOM-06")!;
-      check(
-        sh.skillQuotas.CASHIER.availableSlots === 2 &&
-          sh.skillQuotas.BARISTA.availableSlots === 0,
-        "Thu ngân tăng đúng +1 (1 -> 2), Pha chế giữ nguyên 0"
-      );
-      return {
-        scenarioId,
-        passed: true,
-        executionClass: "ADAPTER_INTEGRATION",
-        executedAtDisplay: nowVi,
-        summaryVi: "XDOM-06 đạt: Chính thức hoàn +1 slot, Thử việc hoàn +0 slot, cô lập đúng bucket kỹ năng.",
-        assertionsChecked: assertions,
-        diffRows: isoStore.getBeforeAfterDiffRows("SRC-XDOM-06-OFF"),
-      };
+      assertDeep("STATE_TRANSITION", "Chính thức hoàn +1 slot Thu ngân (1->2), Thử việc hoàn +0", "2", String(sh.skillQuotas.CASHIER.availableSlots), sh.skillQuotas.CASHIER.availableSlots === 2);
+      assertDeep("MUTATION_GUARD", "Cô lập bucket Pha chế giữ nguyên 0 slot trống", "0", String(sh.skillQuotas.BARISTA.availableSlots), sh.skillQuotas.BARISTA.availableSlots === 0);
+      return finish("EXECUTABLE_FULL_PATH_PASS", "XDOM-06 đạt: Chính thức +1 slot, Thử việc +0 slot, cô lập đúng bucket kỹ năng.", "SRC-XDOM-06-OFF");
     }
 
     if (scenarioId === "XDOM-07") {
       isoStore.ensureBaselineCaptured("LV-XDOM-07");
-      const prev = lvAdapter.previewLeaveDecision(
-        { requestId: "LV-XDOM-07", decision: "APPROVE" },
-        cht
-      );
-      check(
-        prev.ok && prev.data.additionalAnnualDebitThousandths === 500,
-        "Trừ thêm đúng 0.5 ngày do đã có 0.5 ngày từ Missing Both"
-      );
+      const prev = lvAdapter.previewLeaveDecision({ requestId: "LV-XDOM-07", decision: "APPROVE" }, cht);
+      assertDeep("STATE_TRANSITION", "Trừ thêm đúng 0.5 ngày do đã có 0.5 ngày từ Missing Both", "500", prev.ok ? String(prev.data.additionalAnnualDebitThousandths) : "ERR", prev.ok && prev.data.additionalAnnualDebitThousandths === 500);
       if (prev.ok) {
-        const com = lvAdapter.commitLeaveDecision(
-          {
-            requestId: "LV-XDOM-07",
-            decision: "APPROVE",
-            expectedVersion: prev.data.expectedVersion,
-            expectedBucketSignature: prev.data.expectedBucketSignature,
-            previewToken: prev.data.previewToken,
-          },
-          cht
-        );
-        check(
-          com.ok &&
-            com.data.request.status === "APPROVED" &&
-            com.data.request.committedAdditionalDebitThousandths === 500,
-          "Chốt duyệt LV-XDOM-07 thành công với đúng +0.5 ngày trừ thêm"
-        );
+        const com = lvAdapter.commitLeaveDecision({ requestId: "LV-XDOM-07", decision: "APPROVE", expectedVersion: prev.data.expectedVersion, expectedBucketSignature: prev.data.expectedBucketSignature, previewToken: prev.data.previewToken }, cht);
+        assertDeep("STATE_TRANSITION", "Chốt duyệt LV-XDOM-07 với +0.5 ngày", "500", com.ok ? String(com.data.request.committedAdditionalDebitThousandths) : "ERR", com.ok && com.data.request.committedAdditionalDebitThousandths === 500);
       }
-      return {
-        scenarioId,
-        passed: true,
-        executionClass: "ADAPTER_INTEGRATION",
-        executedAtDisplay: nowVi,
-        summaryVi: "XDOM-07 đạt: Trần AnnualDailyBucket dùng chung giới hạn tổng trừ ngày 07/12 ở đúng 1.0 ngày.",
-        assertionsChecked: assertions,
-        diffRows: isoStore.getBeforeAfterDiffRows("LV-XDOM-07"),
-      };
+      return finish("EXECUTABLE_FULL_PATH_PASS", "XDOM-07 đạt: Trần AnnualDailyBucket giới hạn tổng trừ ngày 07/12 ở đúng 1.0 ngày.", "LV-XDOM-07", "Cầu nối runtime backend thực giữa Attendance & Leave được ghi nhận CONTRACT_PENDING (OPEN-BA-05).");
     }
 
-    // XDOM-08
-    check(
-      !swAdapter.previewShiftSwapDecision(
-        { requestId: "SW-REQ-001", decision: "APPROVE" },
-        tkOnly
-      ).ok,
-      "QL chuyên chấm công bị chặn duyệt Đổi ca"
-    );
-    check(
-      !srcAdapter.previewSrcDecision(
-        { requestId: "SRC-REQ-001", decision: "APPROVE" },
-        tkOnly
-      ).ok,
-      "QL chuyên chấm công bị chặn duyệt Hủy ĐK ca"
-    );
-    check(
-      !lvAdapter.previewLeaveDecision(
-        { requestId: "LV-REQ-001", decision: "APPROVE" },
-        tkOnly
-      ).ok,
-      "QL chuyên chấm công bị chặn duyệt Nghỉ phép"
-    );
-    check(
-      !swAdapter.getShiftSwapDetail("SW-REQ-001", outScope).ok &&
-        !srcAdapter.getSrcDetail("SRC-REQ-001", outScope).ok &&
-        !lvAdapter.getLeaveRequestDetail("LV-REQ-001", outScope).ok,
-      "CHT Quận 1 bị chặn truy cập chi nhánh Hà Nội trên toàn bộ 4 miền"
-    );
-    return {
-      scenarioId,
-      passed: true,
-      executionClass: "ADAPTER_INTEGRATION",
-      executedAtDisplay: nowVi,
-      summaryVi: "XDOM-08 đạt: Phân tách độc lập quyền chức năng HH-728 và Phạm vi chi nhánh trên toàn bộ 4 miền.",
-      assertionsChecked: assertions,
-      diffRows: isoStore.getBeforeAfterDiffRows("SW-REQ-001"),
-    };
+    if (scenarioId === "XDOM-08") {
+      // QC-05: Direct functional permission + Effective Data Scope checks across ALL 4 domains (SW, SRC, LV, LVC)
+      isoStore.ensureBaselineCaptured("SW-REQ-001");
+      const swPerm = swAdapter.previewShiftSwapDecision({ requestId: "SW-REQ-001", decision: "APPROVE" }, tkOnly);
+      const srcPerm = srcAdapter.previewSrcDecision({ requestId: "SRC-REQ-001", decision: "APPROVE" }, tkOnly);
+      const lvPerm = lvAdapter.previewLeaveDecision({ requestId: "LV-REQ-001", decision: "APPROVE" }, tkOnly);
+      const lvcDetPerm = lvAdapter.getLeaveCancelDetail("LVC-REQ-001", tkOnly);
+      const lvcPrevPerm = lvAdapter.previewLeaveCancelDecision({ cancelRequestId: "LVC-REQ-001", decision: "APPROVE" }, tkOnly);
+      const lvcComPerm = lvAdapter.commitLeaveCancelDecision({ cancelRequestId: "LVC-REQ-001", decision: "APPROVE", expectedVersion: 1, expectedTargetLeaveVersion: 1, expectedBucketSignature: "SIG", previewToken: "TOK" }, tkOnly);
+
+      assertDeep("SCOPE_ISOLATION", "QL chuyên chấm công bị chặn 403 trên Đổi ca", "403", swPerm.ok ? "200" : String(swPerm.httpStatus), !swPerm.ok && swPerm.httpStatus === 403);
+      assertDeep("SCOPE_ISOLATION", "QL chuyên chấm công bị chặn 403 trên Hủy đăng ký ca", "403", srcPerm.ok ? "200" : String(srcPerm.httpStatus), !srcPerm.ok && srcPerm.httpStatus === 403);
+      assertDeep("SCOPE_ISOLATION", "QL chuyên chấm công bị chặn 403 trên Đơn nghỉ phép", "403", lvPerm.ok ? "200" : String(lvPerm.httpStatus), !lvPerm.ok && lvPerm.httpStatus === 403);
+      assertDeep("SCOPE_ISOLATION", "QL chuyên chấm công bị chặn 403 trên Đơn hủy nghỉ phép (Detail/Preview/Commit)", "403|403|403", `${lvcDetPerm.ok ? 200 : lvcDetPerm.httpStatus}|${lvcPrevPerm.ok ? 200 : lvcPrevPerm.httpStatus}|${lvcComPerm.ok ? 200 : lvcComPerm.httpStatus}`, !lvcDetPerm.ok && lvcDetPerm.httpStatus === 403 && !lvcPrevPerm.ok && lvcPrevPerm.httpStatus === 403 && !lvcComPerm.ok && lvcComPerm.httpStatus === 403);
+
+      const swScope = swAdapter.getShiftSwapDetail("SW-REQ-001", outScope);
+      const srcScope = srcAdapter.getSrcDetail("SRC-REQ-001", outScope);
+      const lvScope = lvAdapter.getLeaveRequestDetail("LV-REQ-001", outScope);
+      const lvcScope = lvAdapter.getLeaveCancelDetail("LVC-REQ-001", outScope);
+      const lvcPrevScope = lvAdapter.previewLeaveCancelDecision({ cancelRequestId: "LVC-REQ-001", decision: "APPROVE" }, outScope);
+      assertDeep("SCOPE_ISOLATION", "CHT Quận 1 bị chặn 403 OUT_OF_DATA_SCOPE trên đủ cả 4 miền (SW, SRC, LV, LVC)", "403×5 OUT_OF_DATA_SCOPE", `${!swScope.ok && swScope.code}|${!srcScope.ok && srcScope.code}|${!lvScope.ok && lvScope.code}|${!lvcScope.ok && lvcScope.code}|${!lvcPrevScope.ok && lvcPrevScope.code}`, !swScope.ok && swScope.httpStatus === 403 && !srcScope.ok && srcScope.httpStatus === 403 && !lvScope.ok && lvScope.httpStatus === 403 && !lvcScope.ok && lvcScope.httpStatus === 403 && lvcScope.code === "OUT_OF_DATA_SCOPE" && !lvcPrevScope.ok && lvcPrevScope.httpStatus === 403);
+
+      const lvcEntity = isoStore.state.leaveCancelRequests.find((c) => c.cancelRequestId === "LVC-REQ-001")!;
+      assertDeep("MUTATION_GUARD", "Không biến đổi trạng thái trên cả 4 miền sau các truy cập bị chặn", "PENDING", lvcEntity.status, lvcEntity.status === "PENDING");
+      return finish("EXPECTED_GUARD_PASS", "XDOM-08 đạt: Cô lập phân quyền HH-728 & Phạm vi chi nhánh trên đủ cả 4 miền (Đổi ca, Hủy ĐK ca, Nghỉ phép, Hủy nghỉ phép).", "SW-REQ-001");
+    }
+
+    if (scenarioId === "XDOM-09") {
+      isoStore.ensureBaselineCaptured("SRC-XDOM-09");
+      const prev = srcAdapter.previewSrcDecision({ requestId: "SRC-XDOM-09", decision: "APPROVE" }, cht);
+      assertDeep("HTTP_STATUS", "Quản lý mở xem trước SRC-XDOM-09", "200 OK", prev.ok ? "200 OK" : prev.code, prev.ok);
+      const rosterWin = srcAdapter.systemApproveRegistrationIntoAssignmentAndAutoCloseSrc("REG-XDOM-09");
+      const createdAsg = rosterWin.ok
+        ? isoStore.state.assignments.find((a) => a.assignmentId === rosterWin.data.assignmentId)
+        : undefined;
+      assertDeep("STATE_TRANSITION", "Luồng xếp lịch duyệt REG-XDOM-09 -> tạo Assignment ACTIVE & đóng SRC sang AUTO_REJECTED", "ACTIVE|1", rosterWin.ok && createdAsg ? `${createdAsg.status}|${rosterWin.data.closedSrcIds.length}` : "ERR", Boolean(rosterWin.ok && createdAsg && createdAsg.status === "ACTIVE" && rosterWin.data.closedSrcIds.length === 1));
+      if (prev.ok) {
+        const lateCom = srcAdapter.commitSrcDecision({ requestId: "SRC-XDOM-09", decision: "APPROVE", expectedVersion: prev.data.expectedVersion, expectedRegistrationId: prev.data.expectedRegistrationId, expectedShiftInstanceId: prev.data.expectedShiftInstanceId, previewToken: prev.data.previewToken }, cht);
+        assertDeep("REASON_CODE", "Chặn commit SRC muộn sau khi đã tạo ShiftAssignment", "409 STALE_VERSION_CONFLICT", lateCom.ok ? "200 OK" : `${lateCom.httpStatus} ${lateCom.code}`, !lateCom.ok && lateCom.httpStatus === 409 && lateCom.code === "STALE_VERSION_CONFLICT");
+      }
+      assertDeep("MUTATION_GUARD", "Bảo toàn ShiftAssignment mới ở trạng thái ACTIVE", "ACTIVE", createdAsg?.status ?? "MISSING", createdAsg?.status === "ACTIVE");
+      return finish("EXPECTED_GUARD_PASS", "XDOM-09 đạt: Duyệt đăng ký thành Phân công tự động đóng SRC và bảo vệ Assignment mới.", "SRC-XDOM-09");
+    }
+
+    throw new Error(`Chưa định nghĩa bộ kiểm chứng cho mã kịch bản ${scenarioId}`);
   } catch (err) {
     return {
       scenarioId,
       passed: false,
+      resultClassification: "FAIL",
       executionClass: "ADAPTER_INTEGRATION",
+      evidenceClass: "ADAPTER_INTEGRATION",
       executedAtDisplay: nowVi,
+      executedBuildId: APP_BUILD_ID,
+      storeRevisionAtRun,
       summaryVi: err instanceof Error ? err.message : "Lỗi kiểm chứng kịch bản",
+      contractPendingNoticeVi: null,
       assertionsChecked: assertions,
+      deepAssertions,
       diffRows: [],
     };
-  }
-}
-
-export function getDomainGroupLabelVi(domain: QcDomainKey): string {
-  switch (domain) {
-    case "ATTENDANCE":
-      return "Ticket chấm công (SC-01..SC-30)";
-    case "SHIFT_SWAP":
-      return "Đổi ca (SW-01..SW-15)";
-    case "SHIFT_REGISTRATION_CANCELLATION":
-      return "Hủy đăng ký ca (SRC-01..SRC-15)";
-    case "LEAVE_REQUEST":
-      return "Đơn nghỉ phép R2.0 (LV-01..LV-24)";
-    case "LEAVE_CANCEL_REQUEST":
-      return "Đơn hủy nghỉ phép (LVC-01..LVC-12)";
-    case "CROSS_DOMAIN":
-      return "Kiểm thử liên luồng (XDOM-01..XDOM-08)";
   }
 }

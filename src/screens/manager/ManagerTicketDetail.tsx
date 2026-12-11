@@ -22,6 +22,7 @@ import {
   ExternalLink,
 } from "lucide-react";
 import { useManagerApproval } from "@/context/ManagerApprovalContext";
+import { QcOperationalContextStrip } from "@/components/manager/MultiDomainSharedComponents";
 import EvidencePreviewModal from "@/components/manager/EvidencePreviewModal";
 import {
   ApproveConfirmSheet,
@@ -931,6 +932,7 @@ export default function ManagerTicketDetail() {
           {stMeta.label}
         </span>
       </header>
+      <QcOperationalContextStrip />
 
       <div className="p-4 space-y-4">
         {/* SCREEN M16 — Decision Result / Conflict Feedback Banner */}

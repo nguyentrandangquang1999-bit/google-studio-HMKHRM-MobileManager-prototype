@@ -134,11 +134,14 @@ export default function ManagerLayout() {
     );
   }
 
-  // Hide Manager bottom nav on Approval Detail screens so sticky approval CTA bar has clean thumb space
+  // Hide Manager bottom nav on Approval Detail screens and isolated QC Controller routes
   const isApprovalDetailRoute =
     /^\/manager\/approvals\/(tickets|shift-swaps|shift-cancellations|leaves|leave-cancellations)\/[^/]+$/.test(
       location.pathname
     );
+  const isQcRoute =
+    location.pathname === "/manager/qc" ||
+    location.pathname.startsWith("/manager/qc/");
 
   const navDestinations = getManagerBottomNavDestinations(
     activePersona.permission,
@@ -169,7 +172,7 @@ export default function ManagerLayout() {
       <div
         className={cn(
           "flex-1 overflow-y-auto overflow-x-hidden overscroll-contain",
-          isApprovalDetailRoute ? "pb-36" : "pb-20"
+          isApprovalDetailRoute ? "pb-36" : isQcRoute ? "pb-8" : "pb-20"
         )}
       >
         <AnimatePresence mode="wait">
@@ -186,7 +189,7 @@ export default function ManagerLayout() {
         </AnimatePresence>
       </div>
 
-      {!isApprovalDetailRoute && navDestinations.length > 0 && (
+      {!isApprovalDetailRoute && !isQcRoute && navDestinations.length > 0 && (
         <nav
           aria-label="Điều hướng App Quản lý"
           className={cn(

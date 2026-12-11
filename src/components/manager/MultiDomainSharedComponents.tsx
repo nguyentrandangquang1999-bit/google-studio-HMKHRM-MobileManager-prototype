@@ -1,26 +1,220 @@
 import React, { useEffect, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import {
   AlertCircle,
   AlertTriangle,
   ArrowLeft,
+  CheckCircle2,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   ChevronUp,
   Clock,
   FlaskConical,
   History,
   Info,
-  RotateCcw,
+  Lock,
   ShieldAlert,
   X,
+  XCircle,
 } from "lucide-react";
 import { useManagerApproval } from "@/context/ManagerApprovalContext";
-import { useMultiDomainApproval } from "@/context/MultiDomainApprovalContext";
+import {
+  useMultiDomainApproval,
+  useMultiDomainApprovalOptional,
+} from "@/context/MultiDomainApprovalContext";
 import { formatConcisePersonaScope } from "@/lib/managerFilterUtils";
+import { DEDICATED_QC_CONTROLLER_ROUTES } from "@/services/multiDomainQcControllerService";
 import type {
   DomainAuditEvent,
   QcBeforeAfterDiffRow,
 } from "@/types/managerMultiDomainApproval";
+
+export const QcOperationalContextStrip: React.FC = () => {
+  const navigate = useNavigate();
+  const location = useLocation();
+  const ctx = useMultiDomainApprovalOptional();
+  const [pendingNavAction, setPendingNavAction] = useState<(() => void) | null>(
+    null
+  );
+
+  if (!ctx) return null;
+  const {
+    activeQcScenarioId,
+    activeQcSession,
+    manifests,
+    isOperationalDecisionDirty,
+    setOperationalDecisionDirty,
+    prepareScenarioLaunch,
+    exitQcOperationalSession,
+  } = ctx;
+
+  const scenarioId =
+    activeQcSession?.originScenarioId ?? activeQcScenarioId ?? null;
+  const isDetailRoute =
+    /^\/manager\/approvals\/(tickets|shift-swaps|shift-cancellations|leaves|leave-cancellations)\/[^/]+$/.test(
+      location.pathname
+    );
+
+  if (!scenarioId || !isDetailRoute) return null;
+
+  const manifest = manifests.find((m) => m.scenarioId === scenarioId);
+  const returnControllerRoute =
+    activeQcSession?.returnControllerRoute ??
+    (manifest
+      ? DEDICATED_QC_CONTROLLER_ROUTES[manifest.domain]
+      : "/manager/qc");
+
+  const prevScenario = ctx.getAdjacentQcScenario("PREV");
+  const nextScenario = ctx.getAdjacentQcScenario("NEXT");
+
+  const runGuardedNav = (fn: () => void) => {
+    if (isOperationalDecisionDirty) {
+      setPendingNavAction(() => fn);
+      return;
+    }
+    fn();
+  };
+
+  return (
+    <>
+      <div
+        data-testid="qc-operational-context-strip"
+        className="px-3.5 py-2 bg-[#F0F6FA] border-t border-[#558BAD]/30 text-slate-900 space-y-1.5"
+      >
+        <div className="flex items-center justify-between gap-2 text-[11px]">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <FlaskConical className="w-3.5 h-3.5 text-[#558BAD] shrink-0" />
+            <span className="font-semibold text-slate-900 truncate">
+              Đang kiểm thử{" "}
+              <span className="font-mono font-bold text-[#446E8A]">
+                {scenarioId}
+              </span>
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              data-testid="qc-strip-return-scenario"
+              onClick={() =>
+                runGuardedNav(() => {
+                  const target = `${returnControllerRoute}?focus=${encodeURIComponent(
+                    scenarioId
+                  )}`;
+                  exitQcOperationalSession();
+                  navigate(target);
+                })
+              }
+              className="min-h-[32px] px-2.5 py-1 rounded-lg bg-[#558BAD] hover:bg-[#446E8A] text-white font-semibold whitespace-nowrap transition-colors"
+            >
+              Về kịch bản
+            </button>
+            <button
+              type="button"
+              data-testid="qc-strip-return-hub"
+              onClick={() =>
+                runGuardedNav(() => {
+                  exitQcOperationalSession();
+                  navigate("/manager/qc");
+                })
+              }
+              className="min-h-[32px] px-2.5 py-1 rounded-lg border border-[#558BAD]/35 bg-white hover:bg-slate-50 text-slate-800 font-semibold whitespace-nowrap transition-colors"
+            >
+              Về danh mục QC
+            </button>
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between gap-2 text-[11px]">
+          <button
+            type="button"
+            data-testid="qc-strip-prev-case"
+            disabled={!prevScenario}
+            onClick={() => {
+              if (!prevScenario) return;
+              runGuardedNav(() => {
+                const launched = prepareScenarioLaunch(
+                  prevScenario.scenarioId,
+                  returnControllerRoute
+                );
+                if (launched) navigate(launched.targetRoute);
+              });
+            }}
+            className="min-h-[30px] px-2 py-0.5 rounded-lg border border-slate-200 bg-white text-slate-700 font-medium inline-flex items-center gap-1 disabled:opacity-40 disabled:pointer-events-none whitespace-nowrap"
+          >
+            <ChevronLeft className="w-3.5 h-3.5" />
+            <span>
+              Case trước{prevScenario ? ` (${prevScenario.scenarioId})` : ""}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="qc-strip-next-case"
+            disabled={!nextScenario}
+            onClick={() => {
+              if (!nextScenario) return;
+              runGuardedNav(() => {
+                const launched = prepareScenarioLaunch(
+                  nextScenario.scenarioId,
+                  returnControllerRoute
+                );
+                if (launched) navigate(launched.targetRoute);
+              });
+            }}
+            className="min-h-[30px] px-2 py-0.5 rounded-lg border border-slate-200 bg-white text-slate-700 font-medium inline-flex items-center gap-1 disabled:opacity-40 disabled:pointer-events-none whitespace-nowrap"
+          >
+            <span>
+              Case tiếp theo{nextScenario ? ` (${nextScenario.scenarioId})` : ""}
+            </span>
+            <ChevronRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      </div>
+
+      {pendingNavAction ? (
+        <div
+          data-testid="qc-dirty-guard-modal"
+          className="fixed inset-0 z-50 bg-slate-950/55 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <div className="w-full max-w-sm bg-white rounded-2xl border border-slate-200 p-4 space-y-3 shadow-xl">
+            <h3 className="text-sm font-bold text-slate-900">
+              Rời màn hình khi đang có thao tác dở dang?
+            </h3>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              Bạn đang mở hộp thoại xác nhận quyết định hoặc có ghi chú chưa lưu.
+              Nếu chuyển trang ngay bây giờ, nội dung nháp trên màn hình này sẽ
+              bị hủy.
+            </p>
+            <div className="grid grid-cols-2 gap-2 pt-1">
+              <button
+                type="button"
+                data-testid="qc-dirty-guard-stay"
+                onClick={() => setPendingNavAction(null)}
+                className="min-h-[44px] px-3 rounded-xl border border-slate-200 bg-white text-slate-700 text-xs font-semibold"
+              >
+                Ở lại xử lý
+              </button>
+              <button
+                type="button"
+                data-testid="qc-dirty-guard-leave"
+                onClick={() => {
+                  const action = pendingNavAction;
+                  setPendingNavAction(null);
+                  setOperationalDecisionDirty(false);
+                  action();
+                }}
+                className="min-h-[44px] px-3 rounded-xl bg-[#558BAD] hover:bg-[#446E8A] text-white text-xs font-semibold"
+              >
+                Rời màn hình
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+    </>
+  );
+};
 
 export const MultiDomainTopHeader: React.FC<{
   title: string;
@@ -31,7 +225,6 @@ export const MultiDomainTopHeader: React.FC<{
 }> = ({ title, requestCode, subtitle, backRoute, rightSlot }) => {
   const navigate = useNavigate();
   const { activePersona } = useManagerApproval();
-  const { activeQcScenarioId, resetScenarioState } = useMultiDomainApproval();
 
   const fullScopeTooltip =
     activePersona.dataScope.allowedBranchNames.length > 0
@@ -83,40 +276,23 @@ export const MultiDomainTopHeader: React.FC<{
         {rightSlot ? <div className="shrink-0">{rightSlot}</div> : null}
       </div>
 
-      {activeQcScenarioId ? (
-        <div className="px-4 py-1.5 bg-slate-900 text-slate-100 flex items-center justify-between gap-2 text-[11px]">
-          <div className="flex items-center gap-1.5 min-w-0">
-            <FlaskConical className="w-3.5 h-3.5 text-amber-300 shrink-0" />
-            <span className="truncate">
-              Đang kiểm thử kịch bản <strong>{activeQcScenarioId}</strong>
-            </span>
-          </div>
-          <div className="flex items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              onClick={() => resetScenarioState(activeQcScenarioId)}
-              className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-100 flex items-center gap-1 whitespace-nowrap"
-            >
-              <RotateCcw className="w-3 h-3" />
-              Đặt lại
-            </button>
-            <button
-              type="button"
-              onClick={() => navigate("/manager/qc")}
-              className="px-2 py-1 rounded bg-amber-400 text-slate-950 font-semibold whitespace-nowrap"
-            >
-              Bộ điều khiển QC
-            </button>
-          </div>
-        </div>
-      ) : null}
+      <QcOperationalContextStrip />
     </div>
   );
 };
 
-export const MultiDomainToastBanner: React.FC = () => {
+export const MultiDomainToastBanner: React.FC<{
+  expectedEntityId?: string;
+}> = ({ expectedEntityId }) => {
   const { multiDomainToast, clearMultiDomainToast } = useMultiDomainApproval();
   if (!multiDomainToast) return null;
+  if (
+    expectedEntityId &&
+    multiDomainToast.contextEntityId &&
+    multiDomainToast.contextEntityId !== expectedEntityId
+  ) {
+    return null;
+  }
 
   const toneClasses =
     multiDomainToast.tone === "SUCCESS"
@@ -126,7 +302,7 @@ export const MultiDomainToastBanner: React.FC = () => {
       : "bg-slate-900 text-slate-50 border-slate-700";
 
   return (
-    <div className="px-4 pt-3">
+    <div className="px-4 pt-3" data-testid="multi-domain-toast-banner">
       <div
         className={`rounded-2xl border px-3.5 py-2.5 flex items-start justify-between gap-2 text-xs ${toneClasses}`}
       >
@@ -235,7 +411,15 @@ export const TopBlueNoticeCard: React.FC<{
  */
 export const CompactEligibilitySummaryCard: React.FC<{
   sectionTitle?: string;
-  tone: "ELIGIBLE" | "BLOCKED" | "WAITING" | "CONTRACT_PENDING";
+  tone:
+    | "ELIGIBLE"
+    | "BLOCKED"
+    | "LOCKED_PERIOD"
+    | "WAITING"
+    | "CONTRACT_PENDING"
+    | "APPROVED_RESULT"
+    | "REJECTED_RESULT"
+    | "TERMINAL_NEUTRAL";
   headlineVi: string;
   summaryVi: string;
   advisoryNotesVi?: string[];
@@ -245,6 +429,7 @@ export const CompactEligibilitySummaryCard: React.FC<{
     passed: boolean;
     detailVi: string;
   }>;
+  footerContent?: React.ReactNode;
 }> = ({
   sectionTitle = "Điều kiện xử lý",
   tone,
@@ -252,13 +437,22 @@ export const CompactEligibilitySummaryCard: React.FC<{
   summaryVi,
   advisoryNotesVi = [],
   detailChecks = [],
+  footerContent,
 }) => {
   const [showDetails, setShowDetails] = useState(false);
+
+  useEffect(() => {
+    if (detailChecks.length === 0) {
+      setShowDetails(false);
+    }
+  }, [detailChecks.length]);
 
   const surfaceClasses =
     tone === "ELIGIBLE"
       ? "bg-[#F0F6FA] text-slate-900"
-      : tone === "BLOCKED"
+      : tone === "APPROVED_RESULT"
+      ? "bg-emerald-50/90 text-emerald-950"
+      : tone === "BLOCKED" || tone === "LOCKED_PERIOD" || tone === "REJECTED_RESULT"
       ? "bg-rose-50/85 text-rose-950"
       : tone === "CONTRACT_PENDING"
       ? "bg-amber-50/85 text-amber-950"
@@ -267,14 +461,29 @@ export const CompactEligibilitySummaryCard: React.FC<{
   const iconEl =
     tone === "ELIGIBLE" ? (
       <Info className="w-4 h-4 text-[#558BAD] shrink-0 mt-0.5" />
+    ) : tone === "APPROVED_RESULT" ? (
+      <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
+    ) : tone === "REJECTED_RESULT" ? (
+      <XCircle className="w-4 h-4 text-rose-700 shrink-0 mt-0.5" />
+    ) : tone === "LOCKED_PERIOD" ? (
+      <Lock
+        data-testid="eligibility-lock-icon"
+        className="w-4 h-4 text-rose-700 shrink-0 mt-0.5"
+      />
     ) : tone === "BLOCKED" ? (
       <AlertCircle className="w-4 h-4 text-rose-700 shrink-0 mt-0.5" />
+    ) : tone === "TERMINAL_NEUTRAL" ? (
+      <Info className="w-4 h-4 text-slate-600 shrink-0 mt-0.5" />
     ) : (
       <Clock className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
     );
 
   return (
-    <section className="bg-white border border-slate-200 rounded-2xl p-4 space-y-2.5">
+    <section
+      data-testid="compact-eligibility-summary-card"
+      data-card-tone={tone}
+      className="bg-white border border-slate-200 rounded-2xl p-4 space-y-2.5"
+    >
       <div className="flex items-center justify-between gap-2">
         <h2 className="text-sm font-bold text-slate-900">{sectionTitle}</h2>
         {detailChecks.length > 0 ? (
@@ -307,8 +516,17 @@ export const CompactEligibilitySummaryCard: React.FC<{
         </div>
       </div>
 
+      {footerContent ? (
+        <div className="pt-1 border-t border-slate-100 space-y-1.5 text-xs">
+          {footerContent}
+        </div>
+      ) : null}
+
       {advisoryNotesVi.length > 0 ? (
-        <div className="rounded-xl bg-amber-50/90 p-3 space-y-1 text-[11px] text-amber-950">
+        <div
+          data-testid="eligibility-advisory-notes"
+          className="rounded-xl bg-amber-50/90 p-3 space-y-1 text-[11px] text-amber-950"
+        >
           {advisoryNotesVi.map((note, idx) => (
             <div key={idx} className="flex items-start gap-2">
               <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
@@ -454,6 +672,9 @@ export const CollapsibleQaStateInspector: React.FC<{
   diffRows,
 }) => {
   const [open, setOpen] = useState(false);
+  useEffect(() => {
+    setOpen(false);
+  }, [entityId]);
   const changedCount = diffRows.filter((r) => r.changed).length;
 
   return (
@@ -639,6 +860,7 @@ export const DecisionPreviewConfirmSheet: React.FC<{
   warningsVi?: string[];
   note: string;
   onNoteChange: (val: string) => void;
+  minRejectReasonLength?: number;
   errorMessageVi?: string | null;
   onClose: () => void;
   onConfirm: () => void;
@@ -651,13 +873,33 @@ export const DecisionPreviewConfirmSheet: React.FC<{
   warningsVi = [],
   note,
   onNoteChange,
+  minRejectReasonLength,
   errorMessageVi,
   onClose,
   onConfirm,
 }) => {
+  const qcCtx = useMultiDomainApprovalOptional();
+  const isDirty = Boolean(open || note.trim().length > 0);
+
+  useEffect(() => {
+    if (!qcCtx) return;
+    qcCtx.setOperationalDecisionDirty(isDirty);
+    return () => {
+      qcCtx.setOperationalDecisionDirty(false);
+    };
+  }, [isDirty, qcCtx]);
+
   if (!open) return null;
 
   const isReject = decision === "REJECT";
+  const trimmedNoteLength = note.trim().length;
+  const enforceRejectMinLength =
+    isReject &&
+    typeof minRejectReasonLength === "number" &&
+    minRejectReasonLength > 0;
+  const isRejectReasonValid =
+    !enforceRejectMinLength || trimmedNoteLength >= minRejectReasonLength;
+  const isConfirmDisabled = !isRejectReasonValid;
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-950/55 backdrop-blur-xs flex items-end justify-center">
@@ -723,6 +965,18 @@ export const DecisionPreviewConfirmSheet: React.FC<{
               }
               className="w-full rounded-xl border border-slate-200 px-3 py-2.5 text-xs text-slate-900 focus:outline-none focus:border-[#558BAD]"
             />
+            {enforceRejectMinLength ? (
+              <p
+                data-testid="reject-reason-validation-hint"
+                className={`text-[11px] leading-snug ${
+                  isRejectReasonValid ? "text-emerald-700" : "text-slate-500"
+                }`}
+              >
+                {isRejectReasonValid
+                  ? `Lý do hợp lệ (${trimmedNoteLength} ký tự).`
+                  : `Bắt buộc nhập tối thiểu ${minRejectReasonLength} ký tự (không tính khoảng trắng) để mở khóa xác nhận.`}
+              </p>
+            ) : null}
           </div>
 
           {errorMessageVi ? (
@@ -742,11 +996,16 @@ export const DecisionPreviewConfirmSheet: React.FC<{
           </button>
           <button
             type="button"
+            data-testid="decision-sheet-confirm-btn"
+            disabled={isConfirmDisabled}
+            aria-disabled={isConfirmDisabled}
             onClick={onConfirm}
-            className={`min-h-[46px] rounded-xl text-white text-sm font-semibold ${
-              isReject
-                ? "bg-rose-600 hover:bg-rose-700"
-                : "bg-[#558BAD] hover:bg-[#446E8A]"
+            className={`min-h-[46px] rounded-xl text-sm font-semibold transition-colors ${
+              isConfirmDisabled
+                ? "bg-slate-200 text-slate-400 cursor-not-allowed pointer-events-none"
+                : isReject
+                ? "bg-rose-600 hover:bg-rose-700 text-white"
+                : "bg-[#558BAD] hover:bg-[#446E8A] text-white"
             }`}
           >
             {isReject ? "Xác nhận từ chối" : "Xác nhận phê duyệt"}

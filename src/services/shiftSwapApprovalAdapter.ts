@@ -26,17 +26,22 @@ import type {
   MultiDomainAdapterResult,
   OperationalShiftInstance,
   ShiftInstancePublishState,
+  ShiftSwapAssignmentLineage,
   ShiftSwapDecisionPreview,
   ShiftSwapDetailView,
   ShiftSwapEligibilityState,
+  ShiftSwapLeaveConflictContext,
   ShiftSwapMode,
   ShiftSwapRequest,
   ShiftSwapRequestStatus,
+  ShiftSwapScheduleConflictContext,
   ShiftSwapValidationCheck,
   SkillTagId,
 } from "@/types/managerMultiDomainApproval";
 import type { ManagerDemoPersona } from "@/types/managerTicketApproval";
 import {
+  evaluateShiftSwapTimeFence,
+  formatIsoVietnamDisplay,
   formatNowVietnamDisplay,
   MultiDomainOperationalStore,
   multiDomainApprovalStore,
@@ -239,19 +244,44 @@ export class LocalDemoShiftSwapApprovalAdapter {
     });
 
     const periodOpen = shift.payrollPeriodStatus === "OPEN";
+    const cleanPayrollPeriodLabel = shift.payrollPeriodLabel
+      .replace(/\s*\(Đã khóa\)\s*/gi, "")
+      .trim();
     checks.push({
       code: "PAYROLL_OPEN",
       labelVi: "Trạng thái kỳ công",
       passed: periodOpen,
       blocking: true,
       detailVi: periodOpen
-        ? `${shift.payrollPeriodLabel} đang Mở.`
-        : `${shift.payrollPeriodLabel} đã Khóa sổ.`,
+        ? `${cleanPayrollPeriodLabel} đang mở.`
+        : `${cleanPayrollPeriodLabel} đã khóa sổ. Bạn chỉ có thể xem thông tin, không thể duyệt hoặc từ chối yêu cầu này.`,
     });
+
+    const activeReplacementAsg =
+      sourceAssignment.status === "TRANSFERRED_BY_SWAP"
+        ? this.store.state.assignments.find(
+            (a) =>
+              a.shiftInstanceId === shift.shiftInstanceId &&
+              a.assignedSkillTagId === sourceAssignment.assignedSkillTagId &&
+              a.status === "ACTIVE"
+          ) ?? null
+        : null;
+    const effectiveActiveAssignment =
+      sourceAssignment.status === "ACTIVE"
+        ? sourceAssignment
+        : activeReplacementAsg;
+    const actualShiftOwner = effectiveActiveAssignment
+      ? this.store.state.employees.find(
+          (e) => e.employeeId === effectiveActiveAssignment.employeeId
+        ) ?? null
+      : null;
 
     const assignmentOwnedByRequester =
       req.status === "APPROVED"
-        ? sourceAssignment.employeeId === req.recipientEmployeeId
+        ? (sourceAssignment.status === "ACTIVE" &&
+            sourceAssignment.employeeId === req.recipientEmployeeId) ||
+          (sourceAssignment.status === "TRANSFERRED_BY_SWAP" &&
+            Boolean(actualShiftOwner))
         : sourceAssignment.status === "ACTIVE" &&
           sourceAssignment.employeeId === req.requesterEmployeeId;
     checks.push({
@@ -302,7 +332,8 @@ export class LocalDemoShiftSwapApprovalAdapter {
         : `${recipient.employeeName} chưa có kỹ năng ${sourceAssignment.assignedSkillLabelVi} (hiện có: ${recipientSkillsLabelVi || "Chưa gán"}; không hỗ trợ ngoại lệ bỏ qua kỹ năng).`,
     });
 
-    // Overlap check on recipient
+    // Overlap check on recipient (SW-10: expose real conflict metadata strictly within actor data scope)
+    let overlappingShift: OperationalShiftInstance | null = null;
     const overlappingAsg = this.store.state.assignments.find((a) => {
       if (a.assignmentId === sourceAssignment.assignmentId) return false;
       if (a.employeeId !== recipient.employeeId || a.status !== "ACTIVE") {
@@ -311,19 +342,43 @@ export class LocalDemoShiftSwapApprovalAdapter {
       const otherShift = this.store.state.shifts.find(
         (s) => s.shiftInstanceId === a.shiftInstanceId
       );
-      return otherShift ? intervalsOverlap(shift, otherShift) : false;
+      if (otherShift && intervalsOverlap(shift, otherShift)) {
+        overlappingShift = otherShift;
+        return true;
+      }
+      return false;
     });
+    let scheduleConflictContext: ShiftSwapScheduleConflictContext | null = null;
+    let overlapDetailVi = "Người nhận không có ca phân công trùng khung giờ.";
+    if (overlappingAsg && overlappingShift) {
+      const conflictShift = overlappingShift as OperationalShiftInstance;
+      if (this.isInScope(conflictShift.branchId, actor)) {
+        const conflictParts = formatShiftDisplayParts(conflictShift);
+        const displayShiftName = conflictParts.hasTemplateScheduleMismatch
+          ? conflictParts.rawShiftName
+          : conflictParts.cleanShiftName;
+        scheduleConflictContext = {
+          shiftName: displayShiftName,
+          businessWorkDate: conflictShift.businessWorkDate,
+          timeRange: conflictParts.actualTimeRange,
+          branchName: conflictShift.branchName,
+          assignmentId: overlappingAsg.assignmentId,
+        };
+        overlapDetailVi = `Người nhận đang có phân công trùng giờ: ${displayShiftName} · ${conflictShift.businessWorkDate} (${conflictParts.actualTimeRange}) · ${conflictShift.branchName}.`;
+      } else {
+        overlapDetailVi =
+          "Người nhận đang có phân công trùng khung giờ tại chi nhánh ngoài phạm vi hiển thị.";
+      }
+    }
     checks.push({
       code: "NO_SCHEDULE_OVERLAP",
       labelVi: "Không trùng lịch phân công",
       passed: !overlappingAsg,
       blocking: true,
-      detailVi: !overlappingAsg
-        ? "Người nhận không có ca phân công trùng khung giờ."
-        : `Người nhận đang có phân công trùng giờ (${overlappingAsg.assignmentId}).`,
+      detailVi: overlapDetailVi,
     });
 
-    // Conflicting Pending/Approved Leave on recipient
+    // Conflicting Pending/Approved Leave on recipient (SW-11: refined Vietnamese wording & scoped detail link)
     const conflictingLeave = this.store.state.leaveRequests.find((lv) => {
       if (lv.employeeId !== recipient.employeeId) return false;
       if (lv.status !== "PENDING" && lv.status !== "APPROVED") return false;
@@ -333,24 +388,54 @@ export class LocalDemoShiftSwapApprovalAdapter {
       );
       return lvShift ? intervalsOverlap(shift, lvShift) : false;
     });
+    let leaveConflictContext: ShiftSwapLeaveConflictContext | null = null;
+    let leaveConflictDetailVi =
+      "Người nhận không có đơn nghỉ phép Chờ duyệt / Đã duyệt trùng khung giờ.";
+    if (conflictingLeave) {
+      const leaveStatus =
+        conflictingLeave.status === "APPROVED" ? "APPROVED" : "PENDING";
+      const statusLabelVi =
+        leaveStatus === "APPROVED" ? "đã duyệt" : "đang chờ duyệt";
+      const leaveInScope = this.isInScope(conflictingLeave.branchId, actor);
+      const canOpenDetail = Boolean(
+        actor.permission.canAccessManagerWorkspace &&
+          actor.permission.canViewLeaveRequests &&
+          leaveInScope
+      );
+      leaveConflictContext = {
+        requestId: conflictingLeave.requestId,
+        requestCode: canOpenDetail ? conflictingLeave.requestCode : null,
+        status: leaveStatus,
+        statusLabelVi: leaveStatus === "APPROVED" ? "Đã duyệt" : "Chờ duyệt",
+        canOpenDetail,
+        detailRoute: canOpenDetail
+          ? `/manager/approvals/leaves/${conflictingLeave.requestId}`
+          : null,
+      };
+      leaveConflictDetailVi = `Người nhận có đơn nghỉ phép ${statusLabelVi} trùng với khung giờ ca này.`;
+    }
     checks.push({
       code: "NO_CONFLICTING_LEAVE",
       labelVi: "Không trùng đơn nghỉ phép",
       passed: !conflictingLeave,
       blocking: true,
-      detailVi: !conflictingLeave
-        ? "Người nhận không có đơn nghỉ phép Chờ duyệt / Đã duyệt trùng khung giờ."
-        : `Người nhận đang có đơn nghỉ phép ${conflictingLeave.requestCode} (${conflictingLeave.status}) trùng khung giờ.`,
+      detailVi: leaveConflictDetailVi,
     });
 
+    const activeBusinessClockIso = this.store.getBusinessClockIso(
+      req.simulatedBusinessClockIso
+    );
+    const timeFenceEval = evaluateShiftSwapTimeFence(
+      req,
+      shift,
+      activeBusinessClockIso
+    );
     checks.push({
       code: "TIME_FENCE",
       labelVi: "Mốc thời gian khóa đổi ca",
-      passed: req.timeFenceSatisfied,
+      passed: timeFenceEval.passed,
       blocking: true,
-      detailVi: req.timeFenceSatisfied
-        ? `Trong thời hạn cho phép (${req.timeFenceDeadlineDisplay}).`
-        : req.timeFenceDeadlineDisplay,
+      detailVi: timeFenceEval.detailVi,
     });
 
     if (req.laborBudgetExceededAtBranch) {
@@ -393,22 +478,117 @@ export class LocalDemoShiftSwapApprovalAdapter {
       actionBlockReasonVi = "Yêu cầu nằm ngoài phạm vi chi nhánh được phân quyền.";
     } else if (isSelf) {
       actionBlockReasonVi =
-        "Quản lý không được tự phê duyệt hoặc từ chối yêu cầu đổi ca của chính mình.";
+        "Quản lý không được tự phê duyệt hoặc từ chối yêu cầu đổi ca của chính mình. Yêu cầu của bạn cần được cấp quản lý có thẩm quyền xử lý.";
     } else if (!periodOpen) {
-      actionBlockReasonVi = "Kỳ công của ca làm việc đã khóa sổ.";
+      actionBlockReasonVi = `${cleanPayrollPeriodLabel} đã khóa sổ. Bạn chỉ có thể xem thông tin, không thể duyệt hoặc từ chối yêu cầu này.`;
     }
+
+    // SW-15: Only resolve real counterpart assignment/shift if explicitly present in request data (never fabricated)
+    const counterpartAssignment = req.counterpartAssignmentId
+      ? this.store.state.assignments.find(
+          (a) => a.assignmentId === req.counterpartAssignmentId
+        ) ?? null
+      : null;
+    const counterpartShift = req.counterpartShiftInstanceId
+      ? this.store.state.shifts.find(
+          (s) => s.shiftInstanceId === req.counterpartShiftInstanceId
+        ) ?? null
+      : null;
+
+    // SW-F16: Derive assignment lineage strictly from real prior assignment / approved swap records on the SAME shift
+    const lineageChainReversed: string[] = [sourceAssignment.assignmentId];
+    const visitedIds = new Set<string>([sourceAssignment.assignmentId]);
+    let cursorAsg = sourceAssignment;
+    while (
+      cursorAsg.previousAssignmentId &&
+      !visitedIds.has(cursorAsg.previousAssignmentId)
+    ) {
+      const prevAsg = this.store.state.assignments.find(
+        (a) =>
+          a.assignmentId === cursorAsg.previousAssignmentId &&
+          a.shiftInstanceId === shift.shiftInstanceId
+      );
+      if (!prevAsg) break;
+      lineageChainReversed.push(prevAsg.assignmentId);
+      visitedIds.add(prevAsg.assignmentId);
+      cursorAsg = prevAsg;
+    }
+    const assignmentLineageChain = lineageChainReversed.reverse();
+
+    const originSwapCandidate = sourceAssignment.originSwapRequestId
+      ? this.store.state.shiftSwaps.find(
+          (r) =>
+            r.requestId === sourceAssignment.originSwapRequestId &&
+            r.requestId !== req.requestId &&
+            r.shiftInstanceId === shift.shiftInstanceId &&
+            r.status === "APPROVED" &&
+            r.recipientEmployeeId === req.requesterEmployeeId &&
+            assignmentLineageChain.includes(r.sourceAssignmentId)
+        ) ?? null
+      : null;
+
+    const priorSwapInLineage =
+      originSwapCandidate ??
+      this.store.state.shiftSwaps.find(
+        (r) =>
+          r.requestId !== req.requestId &&
+          r.shiftInstanceId === shift.shiftInstanceId &&
+          r.status === "APPROVED" &&
+          r.recipientEmployeeId === req.requesterEmployeeId &&
+          assignmentLineageChain.includes(r.sourceAssignmentId)
+      ) ??
+      null;
+
+    const previousAssignmentOwner = priorSwapInLineage
+      ? this.store.state.employees.find(
+          (e) => e.employeeId === priorSwapInLineage.requesterEmployeeId
+        ) ?? null
+      : null;
+
+    const ownerAfterDecision =
+      req.status === "APPROVED"
+        ? actualShiftOwner ?? recipient
+        : req.status === "REJECTED" ||
+          req.status === "CANCELLED" ||
+          req.status === "EXPIRED"
+        ? actualShiftOwner ?? requester
+        : null;
+
+    const assignmentLineage: ShiftSwapAssignmentLineage = {
+      assignmentId: sourceAssignment.assignmentId,
+      assignmentLineageChain,
+      previousSwapRequestId: priorSwapInLineage?.requestId ?? null,
+      previousSwapRequestCode: priorSwapInLineage?.requestCode ?? null,
+      previousSwapRequestStatus: priorSwapInLineage?.status ?? null,
+      previousAssignmentOwner,
+      currentAssignmentOwner: actualShiftOwner,
+      ownerBeforeDecision: requester,
+      ownerAfterDecision,
+    };
 
     return {
       request: req,
       shift,
       sourceAssignment,
+      counterpartShift,
+      counterpartAssignment,
+      actualShiftOwner,
+      assignmentLineage,
       requester,
       recipient,
       eligibilityState,
       eligibilitySummaryVi,
       validationChecks: checks,
+      scheduleConflictContext,
+      leaveConflictContext,
       canManagerAct: actionBlockReasonVi === null,
       actionBlockReasonVi,
+      businessClockIso: timeFenceEval.businessClockIso,
+      businessClockDisplayVi: timeFenceEval.businessClockDisplayVi,
+      isSimulatedBusinessClock: true,
+      timeFenceCutoffIso: timeFenceEval.cutoffIso,
+      timeFenceCutoffDisplayVi: timeFenceEval.cutoffDisplayVi,
+      timeFencePolicyLabelVi: timeFenceEval.policyLabelVi,
     };
   }
 
@@ -672,7 +852,8 @@ export class LocalDemoShiftSwapApprovalAdapter {
         ok: false,
         httpStatus: 422,
         code: "SELF_APPROVAL_FORBIDDEN",
-        message: "Quản lý không được tự xử lý yêu cầu đổi ca liên quan trực tiếp đến mình.",
+        message:
+          "Quản lý không được tự xử lý yêu cầu đổi ca liên quan trực tiếp đến mình. Yêu cầu của bạn cần được cấp quản lý có thẩm quyền xử lý.",
       };
     }
     if (det.request.status !== "WAITING_MANAGER") {
@@ -686,11 +867,14 @@ export class LocalDemoShiftSwapApprovalAdapter {
       };
     }
     if (det.shift.payrollPeriodStatus !== "OPEN") {
+      const cleanPeriod = det.shift.payrollPeriodLabel
+        .replace(/\s*\(Đã khóa\)\s*/gi, "")
+        .trim();
       return {
         ok: false,
         httpStatus: 422,
         code: "PAYROLL_PERIOD_LOCKED",
-        message: "Kỳ công đã khóa sổ, không thể phê duyệt hoặc từ chối đổi ca.",
+        message: `${cleanPeriod} đã khóa sổ. Bạn chỉ có thể xem thông tin, không thể duyệt hoặc từ chối yêu cầu này.`,
       };
     }
 
@@ -714,14 +898,17 @@ export class LocalDemoShiftSwapApprovalAdapter {
       }
     }
 
+    // SW-F03: Labor Budget Warning is non-blocking advisory for APPROVE confirmation ONLY
+    // (never shown as active warning in Rejection Confirmation Bottom Sheet)
     const warningsVi: string[] = [];
-    if (det.request.laborBudgetExceededAtBranch) {
+    if (input.decision === "APPROVE" && det.request.laborBudgetExceededAtBranch) {
       warningsVi.push(
         "Chi nhánh đang vượt ngưỡng cảnh báo Ngân sách giờ công (CR-12SEP-01: được phép tiếp tục duyệt đổi ca ngang hàng)."
       );
     }
 
     const previewToken = `SWP::${det.request.requestId}::v${det.request.version}::${det.sourceAssignment.assignmentId}::${det.sourceAssignment.employeeId}->${det.recipient.employeeId}::${input.decision}`;
+    const isTwoWay = det.request.swapMode === "TWO_WAY_EXCHANGE";
 
     return {
       ok: true,
@@ -736,12 +923,16 @@ export class LocalDemoShiftSwapApprovalAdapter {
         transferSummaryVi:
           input.decision === "APPROVE"
             ? `Chuyển phân công từ ${det.requester.employeeName} (${det.requester.employeeCode}) sang ${det.recipient.employeeName} (${det.recipient.employeeCode})`
+            : isTwoWay
+            ? `Không thực hiện đổi ca; giữ nguyên phân công hiện tại cho ${det.requester.employeeName} (${det.requester.employeeCode})`
             : `Giữ nguyên phân công hiện tại cho ${det.requester.employeeName} (${det.requester.employeeCode})`,
         skillPreservedLabelVi: `Giữ nguyên vị trí kỹ năng: ${det.sourceAssignment.assignedSkillLabelVi}`,
         warningsVi,
         irreversibleNoticeVi:
           input.decision === "APPROVE"
             ? "Sau khi duyệt đổi ca, phân công được chuyển chính thức sang người nhận. Hệ thống không có thao tác Hoàn tác đổi ca (Undo Swap)."
+            : isTwoWay
+            ? "Yêu cầu đổi ca hai chiều sẽ chuyển sang Đã từ chối; không thực hiện đổi ca và giữ nguyên các phân công hiện tại."
             : "Yêu cầu đổi ca sẽ chuyển sang Đã từ chối; lịch phân công của người nhường ca không thay đổi.",
       },
     };
@@ -772,18 +963,32 @@ export class LocalDemoShiftSwapApprovalAdapter {
         ok: false,
         httpStatus: 422,
         code: "SELF_APPROVAL_FORBIDDEN",
-        message: "Quản lý không được tự xử lý yêu cầu đổi ca của chính mình.",
+        message:
+          "Quản lý không được tự xử lý yêu cầu đổi ca của chính mình. Yêu cầu của bạn cần được cấp quản lý có thẩm quyền xử lý.",
       };
     }
 
-    if (this.store.qcNextCommitSimulatedError) {
-      const sim = this.store.qcNextCommitSimulatedError;
-      this.store.qcNextCommitSimulatedError = null;
+    const sim = this.store.consumeSimulatedErrorForEntity(det.request.requestId);
+    if (sim) {
       return {
         ok: false,
         httpStatus: sim.httpStatus,
         code: sim.code,
         message: sim.message,
+      };
+    }
+
+    // SW-F17: Explicitly re-verify Locked Period at commit boundary before any mutation
+    // (handles both direct commit attempts and periods locked after opening Confirmation Bottom Sheet)
+    if (det.shift.payrollPeriodStatus !== "OPEN") {
+      const cleanPeriod = det.shift.payrollPeriodLabel
+        .replace(/\s*\(Đã khóa\)\s*/gi, "")
+        .trim();
+      return {
+        ok: false,
+        httpStatus: 422,
+        code: "PAYROLL_PERIOD_LOCKED",
+        message: `${cleanPeriod} đã khóa sổ. Bạn chỉ có thể xem thông tin, không thể duyệt hoặc từ chối yêu cầu này.`,
       };
     }
 
@@ -827,27 +1032,43 @@ export class LocalDemoShiftSwapApprovalAdapter {
       };
     }
 
-    const nowVi = formatNowVietnamDisplay();
     const req = det.request;
     const asg = det.sourceAssignment;
+    // SW-F05: Use controlled simulated Business Clock consistently for decision & audit timestamps,
+    // while recording actual wall-clock execution timestamp separately (never faking real test time).
+    const commitBusinessClockIso = this.store.getBusinessClockIso(
+      req.simulatedBusinessClockIso
+    );
+    const businessNowVi = formatIsoVietnamDisplay(commitBusinessClockIso);
+    const actualExecutedAtVi = formatNowVietnamDisplay();
 
     if (input.decision === "APPROVE") {
       asg.employeeId = det.recipient.employeeId;
-      asg.assignedAtDisplay = nowVi;
+      asg.assignedAtDisplay = businessNowVi;
       asg.sourceNote = `Chuyển nhượng từ ${det.requester.employeeName} qua ${req.requestCode}`;
       req.status = "APPROVED";
       req.version += 1;
       req.managerDecisionNote = note || null;
       req.decidedByName = actor.displayName;
       req.decidedByRole = actor.permission.roleLabel;
-      req.decidedAtDisplay = nowVi;
+      req.decidedAtDisplay = businessNowVi;
+      req.decidedBusinessClockIso = commitBusinessClockIso;
+      req.decidedActualExecutedAtDisplay = actualExecutedAtVi;
+      req.notificationDeliveryRecord = {
+        status: "SIMULATED",
+        recipientIds: [det.requester.employeeId, det.recipient.employeeId],
+        summaryVi: `Đã ghi nhận mô phỏng (SIMULATED) thông báo phê duyệt đổi ca ${req.requestCode} tới ${det.requester.employeeName} (${det.requester.employeeCode}) và ${det.recipient.employeeName} (${det.recipient.employeeCode}); chưa tích hợp gửi Push/SMS production.`,
+      };
+      const laborBudgetAuditNote = req.laborBudgetExceededAtBranch
+        ? " Ghi nhận cảnh báo định mức giờ công chi nhánh (CR-12SEP-01 — không chặn duyệt đổi ca ngang hàng)."
+        : "";
       req.auditTrail.push({
-        eventId: `AUD-${req.requestId}-${req.version}`,
-        atDisplay: nowVi,
+        eventId: `AUD-${req.requestId}-${req.auditTrail.length + 1}`,
+        atDisplay: businessNowVi,
         actorName: actor.displayName,
         actorRole: actor.permission.roleLabel,
         actionLabelVi: "Đã duyệt đổi ca",
-        detailVi: `Chuyển phân công ${asg.assignmentId} (${asg.assignedSkillLabelVi}) từ ${det.requester.employeeName} sang ${det.recipient.employeeName}.${note ? ` Ghi chú: ${note}` : ""}`,
+        detailVi: `Chuyển phân công ${asg.assignmentId} (${asg.assignedSkillLabelVi}) từ ${det.requester.employeeName} sang ${det.recipient.employeeName}.${laborBudgetAuditNote}${note ? ` Ghi chú: ${note}` : ""}`,
         tone: "SUCCESS",
       });
     } else {
@@ -856,14 +1077,19 @@ export class LocalDemoShiftSwapApprovalAdapter {
       req.managerDecisionNote = note;
       req.decidedByName = actor.displayName;
       req.decidedByRole = actor.permission.roleLabel;
-      req.decidedAtDisplay = nowVi;
+      req.decidedAtDisplay = businessNowVi;
+      req.decidedBusinessClockIso = commitBusinessClockIso;
+      req.decidedActualExecutedAtDisplay = actualExecutedAtVi;
       req.auditTrail.push({
-        eventId: `AUD-${req.requestId}-${req.version}`,
-        atDisplay: nowVi,
+        eventId: `AUD-${req.requestId}-${req.auditTrail.length + 1}`,
+        atDisplay: businessNowVi,
         actorName: actor.displayName,
         actorRole: actor.permission.roleLabel,
         actionLabelVi: "Từ chối đổi ca",
-        detailVi: `Giữ nguyên phân công cho ${det.requester.employeeName}. Lý do: ${note}`,
+        detailVi:
+          req.swapMode === "TWO_WAY_EXCHANGE"
+            ? `Không thực hiện đổi ca; giữ nguyên phân công hiện tại cho ${det.requester.employeeName}. Lý do: ${note}`
+            : `Giữ nguyên phân công cho ${det.requester.employeeName}. Lý do: ${note}`,
         tone: "DANGER",
       });
     }
